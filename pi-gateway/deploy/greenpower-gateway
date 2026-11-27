@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+set -eu
+cd /opt/greenpower-gateway
+exec /usr/bin/python3 -m greenpower_gateway --config /etc/greenpower-gateway/gateway.json "$@"

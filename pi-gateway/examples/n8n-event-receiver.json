@@ -1,0 +1,140 @@
+{
+  "name": "GreenPower Pi · 事件接收（未配置，不发布）",
+  "nodes": [
+    {
+      "id": "pi-webhook",
+      "name": "接收树莓派事件",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "greenpower-pi-events",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "pi-validate",
+      "name": "校验事件",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const b=$json.body;\nconst allowed=['cycle_started','cycle_suspected_finished','cycle_interrupted','device_offline','device_recovered'];\nconst uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\nif(!b || b.schema_version!==1 || !uuid.test(b.event_id||'') || !/^[\\w.-]{1,64}$/.test(b.device_id||'') || !allowed.includes(b.event_type)) throw new Error('Invalid event identity/type');\nif(!['pi_socket128_NOT_identity_verified','simulation_NOT_hardware'].includes(b.source)) throw new Error('Unknown source');\nconst t=b.occurred_at_ms;\nif(!Number.isFinite(t) || t<1577808000000 || t>Date.now()+30000) throw new Error('Invalid event timestamp');\nif(b.event_type.startsWith('cycle_') && !uuid.test(b.cycle_id||'')) throw new Error('Missing cycle ID');\nconst fields=['schema_version','gateway_id','device_id','device_name','event_id','event_type','cycle_id','occurred_at_ms','source','session_id','started_at_ms','ended_at_ms','duration_seconds','observed_energy_kwh','observed_seconds','reason','inferred'];\nconst event=Object.fromEntries(fields.filter(k=>b[k]!==undefined).map(k=>[k,b[k]]));\nevent.live_alert_eligible=b.source==='pi_socket128_NOT_identity_verified' && b.live_alert_eligible===true && Date.now()>=t && Date.now()-t<=120000;\nevent.delivery=event.live_alert_eligible?'live':'history';\nreturn [{json:event}];"
+      }
+    },
+    {
+      "id": "pi-persist",
+      "name": "持久化事件（先配置真实存储接口）",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://REPLACE-EVENT-STORE.invalid/api/events",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "pi-check",
+      "name": "核对保存回执",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const r=$json; const id=$('校验事件').first().json.event_id;\nif(!r || r.event_id!==id || !(r.stored===true || r.duplicate===true)) throw new Error('Event store did not confirm durable storage');\nreturn [{json:{accepted:true,event_id:id}}];"
+      }
+    },
+    {
+      "id": "pi-respond",
+      "name": "确认接收",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        960,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "接收树莓派事件": {
+      "main": [
+        [
+          {
+            "node": "校验事件",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "校验事件": {
+      "main": [
+        [
+          {
+            "node": "持久化事件（先配置真实存储接口）",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "持久化事件（先配置真实存储接口）": {
+      "main": [
+        [
+          {
+            "node": "核对保存回执",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "核对保存回执": {
+      "main": [
+        [
+          {
+            "node": "确认接收",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai"
+  },
+  "pinData": {},
+  "tags": []
+}

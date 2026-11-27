@@ -1,0 +1,10 @@
+[Unit]
+Description=Check whether a VPN screen should select GreenPower plan 1
+
+[Timer]
+OnBootSec=12s
+OnUnitInactiveSec=12s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

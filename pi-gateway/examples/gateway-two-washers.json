@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "gateway_id": "greenpower-pi-01",
+  "mode": "real",
+  "data_dir": "/var/lib/greenpower-gateway",
+  "summary_seconds": 1.0,
+  "stale_seconds": 15,
+  "upload_interval_seconds": 10,
+  "min_frame_fraction": 0.85,
+  "max_burst_seconds": 2.5,
+  "max_database_mb": 512,
+  "history_days": 3,
+  "raw": {
+    "enabled": false,
+    "max_total_mb": 128,
+    "segment_mb": 8
+  },
+  "cloud": {
+    "enabled": false,
+    "base_url": "https://um-sdg-greenpower.pages.dev",
+    "token_env": "GML_INGEST_KEY"
+  },
+  "n8n": {
+    "enabled": false,
+    "webhook_url": "",
+    "token_env": "GML_N8N_TOKEN",
+    "max_event_age_seconds": 120
+  },
+  "devices": [
+    {
+      "id": "washer-01",
+      "name": "1楼洗衣机01",
+      "host": "192.168.50.11",
+      "port": 8266,
+      "source_ip": "",
+      "sample_rate_configured": 6400,
+      "start_data_on_connect": false,
+      "power_control_enabled": false,
+      "relay_encoding": "manual_utf8",
+      "appliance_id": null,
+      "cloud_token_env": "GML_INGEST_KEY_WASHER_01",
+      "calibration": {
+        "confirmed": false,
+        "sample_rate_verified": false,
+        "freshness_verified": false,
+        "voltage_scale": 1.935205,
+        "current_scale": 0.011848,
+        "voltage_offset": 0.0,
+        "current_offset": 0.0,
+        "current_sign": 1
+      },
+      "washing": {
+        "enabled": false,
+        "confirmed": false,
+        "on_w": 50,
+        "off_w": 10,
+        "start_seconds": 10,
+        "finish_seconds": 300,
+        "minimum_cycle_seconds": 60,
+        "baseline_seconds": 30,
+        "maximum_gap_seconds": 2.5
+      }
+    },
+    {
+      "id": "washer-02",
+      "name": "1楼洗衣机02",
+      "host": "192.168.50.12",
+      "port": 8266,
+      "source_ip": "",
+      "sample_rate_configured": 6400,
+      "start_data_on_connect": false,
+      "power_control_enabled": false,
+      "relay_encoding": "manual_utf8",
+      "appliance_id": null,
+      "cloud_token_env": "GML_INGEST_KEY_WASHER_02",
+      "calibration": {
+        "confirmed": false,
+        "sample_rate_verified": false,
+        "freshness_verified": false,
+        "voltage_scale": 1.935205,
+        "current_scale": 0.011848,
+        "voltage_offset": 0.0,
+        "current_offset": 0.0,
+        "current_sign": 1
+      },
+      "washing": {
+        "enabled": false,
+        "confirmed": false,
+        "on_w": 50,
+        "off_w": 10,
+        "start_seconds": 10,
+        "finish_seconds": 300,
+        "minimum_cycle_seconds": 60,
+        "baseline_seconds": 30,
+        "maximum_gap_seconds": 2.5
+      }
+    }
+  ]
+}

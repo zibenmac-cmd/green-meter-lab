@@ -1,0 +1,12 @@
+[Unit]
+Description=GreenPower gateway boot Wi-Fi selection
+Wants=NetworkManager.service
+After=NetworkManager.service
+Before=greenpower-gateway.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/greenpower-gateway select-at-boot
+RemainAfterExit=yes
+TimeoutStartSec=50
+UMask=0077

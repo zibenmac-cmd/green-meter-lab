@@ -1,0 +1,36 @@
+[Unit]
+Description=GreenPower Raspberry Pi socket gateway
+After=network-online.target greenpower-network-boot.service
+Wants=network-online.target greenpower-network-boot.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=greenpower
+Group=greenpower
+WorkingDirectory=/opt/greenpower-gateway
+EnvironmentFile=-/etc/greenpower-gateway/gateway.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m greenpower_gateway --config /etc/greenpower-gateway/gateway.json run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+StateDirectory=greenpower-gateway
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/greenpower-gateway
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

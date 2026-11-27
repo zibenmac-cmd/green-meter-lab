@@ -1,0 +1,12 @@
+[Unit]
+Description=Detect authenticated GreenPower VPN screen
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/greenpower-gateway vpn-display --apply
+RuntimeDirectory=greenpower-vpn-display
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+TimeoutStartSec=180
