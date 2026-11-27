@@ -14,6 +14,7 @@ DEFAULT_DEVICE = {
     "power_control_enabled": False, "relay_encoding": "manual_utf8", "appliance_id": None,
     "cloud_token_env": "",
     "calibration": {"confirmed": False, "sample_rate_verified": False, "freshness_verified": False,
+                    "remove_dc": True, "negative_clamp_w": 5.0,
                     "voltage_scale": 1.935205, "current_scale": 0.011848,
                     "voltage_offset": 0.0, "current_offset": 0.0, "current_sign": 1},
     "washing": {"enabled": False, "confirmed": False, "on_w": 50, "off_w": 10,
@@ -34,7 +35,8 @@ DEFAULT = {
     "max_database_mb": 512, "history_days": 3,
     "raw": {"enabled": False, "max_total_mb": 128, "segment_mb": 8},
     "cloud": {"enabled": False, "base_url": "https://um-sdg-greenpower.pages.dev",
-              "token_env": "GML_INGEST_KEY", "waveforms": False},
+              "token_env": "GML_INGEST_KEY", "waveforms": False,
+              "active_upload_seconds": 10, "idle_upload_seconds": 30, "power_step_w": 15.0},
     "n8n": {"enabled": False, "webhook_url": "", "token_env": "GML_N8N_TOKEN",
             "max_event_age_seconds": 120},
     "devices": [DEFAULT_DEVICE],
@@ -141,8 +143,9 @@ def validate(c):
         cal = d["calibration"]
         if any(type(d[k]) is not bool for k in ("start_data_on_connect", "power_control_enabled")):
             raise ValueError("device flags must be JSON booleans")
-        if any(type(cal[k]) is not bool for k in ("confirmed", "sample_rate_verified", "freshness_verified")):
-            raise ValueError("verification flags must be JSON booleans")
+        if any(type(cal[k]) is not bool for k in ("confirmed", "sample_rate_verified", "freshness_verified", "remove_dc")):
+            raise ValueError("verification and AC-coupling flags must be JSON booleans")
+        number(cal["negative_clamp_w"], 0, 100, "negative_clamp_w")
         for k in ("voltage_scale", "current_scale"):
             number(cal[k], 1e-9, 1000, k)
         for k in ("voltage_offset", "current_offset"):
@@ -167,6 +170,11 @@ def validate(c):
         raise ValueError("simulation must not manage Wi-Fi")
     if type(c["cloud"]["waveforms"]) is not bool:
         raise ValueError("cloud.waveforms must be a JSON boolean")
+    number(c["cloud"]["active_upload_seconds"], 1, 45, "cloud active_upload_seconds")
+    number(c["cloud"]["idle_upload_seconds"], 1, 45, "cloud idle_upload_seconds")
+    number(c["cloud"]["power_step_w"], 0, 10000, "cloud power_step_w")
+    if c["cloud"]["idle_upload_seconds"] < c["cloud"]["active_upload_seconds"]:
+        raise ValueError("cloud idle_upload_seconds must be >= active_upload_seconds")
     for sink, key in [("cloud", "base_url"), ("n8n", "webhook_url")]:
         s = c[sink]
         if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", s["token_env"]):

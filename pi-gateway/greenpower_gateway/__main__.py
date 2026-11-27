@@ -6,6 +6,7 @@ import platform
 import sys
 from pathlib import Path
 from . import __version__
+from .calibrate import run_calibration
 from .config import NETWORK_MODES, device_target, load
 from .network import select_at_boot, switch
 from .panel import panel, send_control
@@ -36,6 +37,16 @@ def main():
     export.add_argument("--output", required=True, type=Path)
     replay = sub.add_parser("inspect-bin", help="read-only protocol inspection, never uploads")
     replay.add_argument("path", type=Path)
+    cal = sub.add_parser("calibrate", help="one-step empty baseline or known-load power calibration")
+    cal.add_argument("--device", default="")
+    cal.add_argument("--seconds", type=float, default=5.0)
+    cal.add_argument("--bin", dest="bin_path", type=Path, default=None, help="offline capture file for verification")
+    cal.add_argument("--empty", action="store_true", help="measure empty/standby noise floor and DC offset")
+    cal.add_argument("--watts", type=float, default=None, help="steady reference load active power in W")
+    cal.add_argument("--volts", type=float, default=None, help="optional reference line voltage in V")
+    cal.add_argument("--amps", type=float, default=None, help="optional reference current in A for cross-check")
+    cal.add_argument("--save", action="store_true", help="save calibrated parameters to gateway.json")
+    cal.add_argument("--confirm", action="store_true", help="mark live load calibration as confirmed")
     control = sub.add_parser("control", help="explicit commands to the running gateway's local socket")
     control.add_argument("--device", required=True)
     control.add_argument("--action", required=True, choices=["start-data", "stop-data", "power-on", "power-off", "query-config", "query-mode", "query-role"])
@@ -99,6 +110,13 @@ def main():
                 print(f"Exported {len(rows)} records (JSON Lines). Original data retained.")
         finally:
             store.close()
+    elif args.command == "calibrate":
+        report = run_calibration(
+            args.config, device_id=args.device, seconds=args.seconds, bin_path=args.bin_path,
+            empty=args.empty, watts=args.watts, volts=args.volts, amps=args.amps,
+            save=args.save, confirm=args.confirm,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.command == "control":
         request = {"device_id": args.device, "action": args.action, "confirm_device": args.confirm_device}
         result = send_control(config, request)

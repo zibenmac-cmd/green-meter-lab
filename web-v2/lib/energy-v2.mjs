@@ -13,11 +13,11 @@ export function validateRows(input,now=Date.now()){
  const quality=['calibrated','reference'].includes(r.quality)?r.quality:(Number.isFinite(r.estimated_power_w)?'reference':'calibrated');
  const power=r.power??(quality==='reference'?r.estimated_power_w:r.power_w);
  if(!Number.isFinite(power)||power<0||power>1e6)throw Error(`第 ${index+1} 条功率无效；负功率须先检查通道与极性`);
- const energy=r.energy??r.energy_kwh??null;if(energy!==null&&(!Number.isFinite(energy)||energy<0||energy>1e12))throw Error('累计电量无效');
- if(quality==='reference'&&energy!==null)throw Error('未标定参考功率不能冒充累计电表读数');
+ if(quality==='reference'&&(r.energy!=null||r.energy_kwh!=null))throw Error('未标定参考功率不能冒充累计电表读数');
+ const energy=quality==='reference'?(r.estimated_energy_kwh??null):(r.energy??r.energy_kwh??null);if(energy!==null&&(!Number.isFinite(energy)||energy<0||energy>1e12))throw Error('累计电量无效');
  const session=String(r.session_id||'meter-counter').slice(0,100),state=['running','off','standby'].includes(r.state)?r.state:'unknown';
  const key=r.device_id+'|'+timestamp;if(keys.has(key))throw Error('本次提交存在重复时间记录');keys.add(key);
- return{device_id:r.device_id,timestamp,session_id:session,power,energy,quality,appliance_id:typeof r.appliance_id==='string'?r.appliance_id.slice(0,64):null,state,state_source:['manual','learned'].includes(r.state_source)?r.state_source:'unknown'};
+ return{device_id:r.device_id,timestamp,session_id:session,power,energy,quality,appliance_id:typeof r.appliance_id==='string'?r.appliance_id.slice(0,64):null,state,state_source:['manual','learned','rule'].includes(r.state_source)?r.state_source:'unknown'};
  });
 }
 // The same bounded intervals power the charts, totals and duration denominators.
@@ -55,4 +55,4 @@ export function demoData(now=Date.now(),days=7){
  return{appliances,rows};
 }
 export function csvRows(text){const lines=[],s=text.replace(/^\uFEFF/,'');let row=[],cell='',quoted=false;for(let i=0;i<s.length;i++){const c=s[i];if(c==='"'){if(quoted&&s[i+1]==='"'){cell+='"';i++;}else quoted=!quoted;}else if(c===','&&!quoted){row.push(cell);cell='';}else if((c==='\n'||c==='\r')&&!quoted){if(c==='\r'&&s[i+1]==='\n')i++;row.push(cell);if(row.some(v=>v.trim()))lines.push(row);row=[];cell='';}else cell+=c;}if(quoted)throw Error('CSV 引号没有闭合');row.push(cell);if(row.some(v=>v.trim()))lines.push(row);const head=lines.shift()?.map(x=>x.trim());if(!head||!['device_id','timestamp'].every(k=>head.includes(k))||!['power_w','estimated_power_w'].some(k=>head.includes(k))||new Set(head).size!==head.length)throw Error('请使用页面提供的 CSV 模板');const records=lines.map((r,i)=>{if(r.length!==head.length)throw Error(`CSV 第 ${i+2} 行列数不符`);const o=Object.fromEntries(head.map((k,j)=>[k,r[j].trim()]));for(const k of['power_w','estimated_power_w','energy_kwh'])if(k in o)o[k]=o[k]===''?null:Number(o[k]);return o;});return validateRows(records);}
-export function toCSV(rows){const cols=['device_id','timestamp','session_id','power_w','estimated_power_w','energy_kwh','quality','appliance_id','state','state_source'];const escape=x=>'"'+String(x??'').replaceAll('"','""')+'"';return '\uFEFF'+cols.join(',')+'\r\n'+rows.map(r=>cols.map(k=>escape(k==='timestamp'?new Date(r.timestamp).toISOString():k==='power_w'?r.quality==='calibrated'?r.power:null:k==='estimated_power_w'?r.quality==='reference'?r.power:null:k==='energy_kwh'?r.energy:r[k])).join(',')).join('\r\n');}
+export function toCSV(rows){const cols=['device_id','timestamp','session_id','power_w','estimated_power_w','energy_kwh','quality','appliance_id','state','state_source'];const escape=x=>'"'+String(x??'').replaceAll('"','""')+'"';return '\uFEFF'+cols.join(',')+'\r\n'+rows.map(r=>cols.map(k=>escape(k==='timestamp'?new Date(r.timestamp).toISOString():k==='power_w'?r.quality==='calibrated'?r.power:null:k==='estimated_power_w'?r.quality==='reference'?r.power:null:k==='energy_kwh'?(r.quality==='calibrated'?r.energy:null):r[k])).join(',')).join('\r\n');}

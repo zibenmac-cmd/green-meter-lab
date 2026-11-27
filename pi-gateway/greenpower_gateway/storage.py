@@ -61,17 +61,20 @@ class Store:
             row = self.db.execute("SELECT payload FROM states WHERE device=?", (device,)).fetchone()
             return json.loads(row[0]) if row else None
 
-    def commit(self, device, state, status, reading=None, events=(), cloud_route=None, n8n_route=None):
+    def commit(self, device, state, status, reading=None, events=(), cloud_route=None, n8n_route=None, cloud_readings=None):
         with self.lock, self.db:
             self._space()
             self.db.execute("INSERT INTO states VALUES(?,?) ON CONFLICT(device) DO UPDATE SET payload=excluded.payload", (device, self.text(state)))
             self.db.execute("INSERT INTO statuses VALUES(?,?) ON CONFLICT(device) DO UPDATE SET payload=excluded.payload", (device, self.text(status)))
+            inserted_reading = False
             if reading:
                 timestamp = reading["timestamp_ms"]
-                changed = self.db.execute("INSERT OR IGNORE INTO readings(device,timestamp,payload,cloud_required) VALUES(?,?,?,?)",
-                                          (device, timestamp, self.text(reading), int(bool(cloud_route)))).rowcount
-                if changed and cloud_route:
-                    self._enqueue("cloud", cloud_route, device, f"{device}:{timestamp}", reading)
+                inserted_reading = bool(self.db.execute("INSERT OR IGNORE INTO readings(device,timestamp,payload,cloud_required) VALUES(?,?,?,?)",
+                                                        (device, timestamp, self.text(reading), int(bool(cloud_route)))).rowcount)
+            if cloud_route:
+                to_enqueue = ([reading] if (reading and inserted_reading) else []) if cloud_readings is None else cloud_readings
+                for item in to_enqueue:
+                    self._enqueue("cloud", cloud_route, device, f'{device}:{item["timestamp_ms"]}', item)
             for event in events:
                 changed = self.db.execute("INSERT OR IGNORE INTO events(id,device,timestamp,payload) VALUES(?,?,?,?)", (event["event_id"], device, event["occurred_at_ms"], self.text(event))).rowcount
                 if changed and n8n_route:
@@ -96,7 +99,9 @@ class Store:
                 self.db.execute("DELETE FROM outbox WHERE id=?", (row["id"],))
                 if row["sink"] == "cloud":
                     data = json.loads(row["payload"])
-                    self.db.execute("UPDATE readings SET cloud_acked=1 WHERE device=? AND timestamp=?", (row["device"], data["timestamp_ms"]))
+                    start_ms = data.get("window_start_ms", data["timestamp_ms"])
+                    self.db.execute("UPDATE readings SET cloud_acked=1 WHERE device=? AND timestamp>=? AND timestamp<=?",
+                                    (row["device"], start_ms, data["timestamp_ms"]))
                 elif row["sink"] == "n8n":
                     self.db.execute("UPDATE events SET delivered_at=? WHERE id=?", (time.time(), row["unique_key"]))
             if rows and rows[0]["sink"] == "cloud":

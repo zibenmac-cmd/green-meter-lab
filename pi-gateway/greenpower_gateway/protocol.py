@@ -112,18 +112,42 @@ def encode_fixture(voltage, current):
     return HEADER + struct.pack("<256h", *words) + struct.pack("<H", (512 + sum(words)) & 65535) + b"\x11"
 
 
-def measure(frame, calibration):
+def raw_frame_stats(frame):
+    """Per-cycle AC statistics for 128-point socket128 frames (1 cycle at 50 Hz / 6400 Hz)."""
     if any(abs(x) >= 32760 for x in frame.voltage + frame.current):
         raise ValueError("ADC clipping")
-    mean_v = sum(frame.voltage)/128
-    if math.sqrt(sum((x-mean_v)**2 for x in frame.voltage)/128) <= 5:
+    mean_v = sum(frame.voltage) / 128
+    mean_i = sum(frame.current) / 128
+    ac_v = [x - mean_v for x in frame.voltage]
+    ac_i = [x - mean_i for x in frame.current]
+    v_adc_rms = math.sqrt(sum(x * x for x in ac_v) / 128)
+    if v_adc_rms <= 5:
         raise ValueError("voltage ADC signal too small")
-    v = [(x - calibration["voltage_offset"]) * calibration["voltage_scale"] for x in frame.voltage]
-    i = [(x - calibration["current_offset"]) * calibration["current_scale"] * calibration["current_sign"] for x in frame.current]
+    i_adc_rms = math.sqrt(sum(x * x for x in ac_i) / 128)
+    vi_adc_mean = sum(a * b for a, b in zip(ac_v, ac_i)) / 128
+    return {
+        "mean_v": mean_v,
+        "mean_i": mean_i,
+        "v_adc_rms": v_adc_rms,
+        "i_adc_rms": i_adc_rms,
+        "vi_adc_mean": vi_adc_mean,
+    }
+
+
+def measure(frame, calibration):
+    stats = raw_frame_stats(frame)
+    remove_dc = calibration.get("remove_dc", True)
+    base_v = stats["mean_v"] if remove_dc else 0.0
+    base_i = stats["mean_i"] if remove_dc else 0.0
+    v = [(x - base_v - calibration["voltage_offset"]) * calibration["voltage_scale"] for x in frame.voltage]
+    i = [(x - base_i - calibration["current_offset"]) * calibration["current_scale"] * calibration["current_sign"] for x in frame.current]
     vrms = math.sqrt(sum(x*x for x in v) / 128)
     irms = math.sqrt(sum(x*x for x in i) / 128)
     power = sum(a*b for a, b in zip(v, i)) / 128
-    if not all(math.isfinite(x) for x in (vrms, irms, power)) or not 0 <= power <= 1_000_000:
+    clamp_w = calibration.get("negative_clamp_w", 5.0)
+    if not all(math.isfinite(x) for x in (vrms, irms, power)) or power < -clamp_w or power > 1_000_000:
         raise ValueError("invalid or negative power; verify channels, gain, zero and polarity")
+    if power < 0:
+        power = 0.0
     return {"voltage_v": vrms, "current_a": irms, "power_w": power,
-            "power_factor": power/(vrms*irms) if vrms*irms > 1e-9 else None}
+            "power_factor": min(1.0, power/(vrms*irms)) if vrms*irms > 1e-9 else None}

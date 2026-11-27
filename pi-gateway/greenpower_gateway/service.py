@@ -28,6 +28,7 @@ class Processor:
         self.tracker = WashTracker(device["washing"], store.state(device["id"]))
         self.session = str(uuid.uuid4())
         self.offline = True
+        self._reset_session_accumulators()
         self.status = {"device_id": device["id"], "name": device["name"], "connection": "not_connected",
                        "washing_state": "unknown", "last_valid_measurement_ms": None,
                        "sample_rate_configured": device["sample_rate_configured"],
@@ -36,24 +37,67 @@ class Processor:
         events = self.tracker.interrupt(int(time.time()*1000), "gateway_restart")
         self.save(events=events)
 
+    def _reset_session_accumulators(self):
+        self.session_energy_kwh = 0.0
+        self.last_energy_ms = None
+        self.last_energy_power_w = None
+        self.last_energy_quality = None
+        self._cloud_anchor = None
+        self._cloud_bucket = None
+
+    @staticmethod
+    def _pilot_state(washing_state, power_w=None):
+        if washing_state == "cycle_in_progress":
+            return "running"
+        if washing_state in ("standby", "suspected_finished"):
+            return "off" if power_w is not None and power_w <= 1.0 else "standby"
+        return "unknown"
+
+    def _flush_cloud_bucket(self):
+        if self._cloud_bucket is None:
+            return None
+        b = self._cloud_bucket
+        self._cloud_bucket = None
+        last = b["last_row"]
+        power_w = b["weighted_power"] / b["duration_ms"] if b["duration_ms"] > 0 else last["power_w"]
+        voltage_v = b["sum_v"] / b["count"]
+        current_a = b["sum_i"] / b["count"]
+        apparent = voltage_v * current_a
+        emitted = {
+            **last,
+            "window_start_ms": b["window_start_ms"],
+            "power_w": power_w,
+            "voltage_v": voltage_v,
+            "current_a": current_a,
+            "power_factor": min(1.0, power_w / apparent) if apparent > 1e-9 else None,
+            "frames": b["frames"],
+            "observed_window_seconds": b["observed_s"],
+        }
+        self._cloud_anchor = emitted
+        return emitted
+
     def envelope(self, event):
         return {"schema_version": 1, "gateway_id": self.config["gateway_id"],
                 "device_id": self.device["id"], "device_name": self.device["name"],
                 "source": "simulation_NOT_hardware" if self.config["mode"] == "simulation" else "pi_socket128_NOT_identity_verified",
                 "session_id": self.session, **event}
 
-    def save(self, reading=None, events=()):
+    def save(self, reading=None, events=(), cloud_readings=()):
         self.status["washing_state"] = self.tracker.data["state"]
-        state = {"cycle_in_progress": "running", "standby": "standby"}.get(self.status["washing_state"], "unknown")
+        power_hint = reading["power_w"] if reading else self.status.get("power_w")
+        state = self._pilot_state(self.status["washing_state"], power_hint)
         if state != self.status.get("pilot_state", "unknown"):
             self.status["pilot_state_at_ms"] = reading["timestamp_ms"] if reading else int(time.time()*1000)
         self.status["pilot_state"] = state
         self.status["cycle_id"] = (self.tracker.data.get("cycle") or {}).get("id")
         self.store.commit(self.device["id"], self.tracker.data, self.status, reading,
                           [self.envelope(e) for e in events], route(self.config, "cloud", self.device),
-                          route(self.config, "n8n", self.device))
+                          route(self.config, "n8n", self.device), cloud_readings=cloud_readings)
 
     def boundary(self, reason, offline=False):
+        trailing = self._flush_cloud_bucket()
+        if trailing is not None:
+            self.save(cloud_readings=[trailing])
         now = int(time.time()*1000)
         events = self.tracker.interrupt(now, reason)
         if offline and not self.offline:
@@ -61,6 +105,7 @@ class Processor:
         if offline:
             self.offline = True
         self.session = str(uuid.uuid4())
+        self._reset_session_accumulators()
         self.status.update(connection="offline" if offline else "quality_hold", note=reason,
                            last_valid_measurement_ms=None)
         self.save(events=events)
@@ -85,27 +130,84 @@ class Processor:
             return
         cal, wash = self.device["calibration"], self.device["washing"]
         verified = all(cal[k] for k in ("confirmed", "sample_rate_verified", "freshness_verified"))
+        quality = "calibrated" if verified else "reference"
+        if self.last_energy_ms is not None and (quality != self.last_energy_quality or timestamp - self.last_energy_ms > 60_000):
+            trailing = self._flush_cloud_bucket()
+            if trailing is not None:
+                self.save(cloud_readings=[trailing])
+            self.session = str(uuid.uuid4())
+            self._reset_session_accumulators()
+        prev_sample_ms = self.last_energy_ms
+        if prev_sample_ms is not None and timestamp > prev_sample_ms:
+            dt_ms = timestamp - prev_sample_ms
+            self.session_energy_kwh += ((self.last_energy_power_w + metrics["power_w"]) * 0.5) * dt_ms / 3_600_000_000.0
+        self.last_energy_ms = timestamp
+        self.last_energy_power_w = metrics["power_w"]
+        self.last_energy_quality = quality
+
         eligible = verified and wash["enabled"] and wash["confirmed"]
         events = self.tracker.update(timestamp, metrics["power_w"], eligible)
         if self.offline:
             events.append(self.tracker.event("device_recovered", timestamp,
                                             measurement_verified=verified))
         self.offline = False
+        washing_state = self.tracker.data["state"]
+        pilot_state = self._pilot_state(washing_state, metrics["power_w"])
         row = {"device_id": self.device["id"], "timestamp_ms": timestamp, "session_id": self.session,
                "profile": profile(self.device), "sample_rate_configured": self.device["sample_rate_configured"],
-               "quality": "calibrated" if verified else "reference", "appliance_id": self.device["appliance_id"],
+               "quality": quality, "appliance_id": self.device["appliance_id"],
                "source": "simulation_NOT_hardware" if self.config["mode"] == "simulation" else "pi_socket128_NOT_identity_verified",
                "frames": frames, "configured_frame_coverage": coverage, "observed_window_seconds": seconds,
-               "timestamp_source": "gateway_receive", "washing_state": self.tracker.data["state"], **metrics}
+               "timestamp_source": "gateway_receive", "washing_state": washing_state,
+               "pilot_state": pilot_state, "session_energy_kwh": round(self.session_energy_kwh, 9), **metrics}
         if frame is not None and self.config["cloud"]["waveforms"]:
             window = waveform(frame)
             if window:
                 row["waveform"] = window
+
+        cloud_cfg = self.config["cloud"]
+        step_w = cloud_cfg.get("power_step_w", 15.0)
+        if cloud_cfg.get("waveforms") or self._cloud_anchor is None:
+            cloud_rows = []
+            if self._cloud_bucket is not None:
+                cloud_rows.append(self._flush_cloud_bucket())
+            emitted = {**row, "window_start_ms": timestamp}
+            self._cloud_anchor = emitted
+            cloud_rows.append(emitted)
+        elif pilot_state != self._cloud_anchor.get("pilot_state") or abs(metrics["power_w"] - self._cloud_anchor["power_w"]) >= step_w:
+            cloud_rows = []
+            if self._cloud_bucket is not None:
+                cloud_rows.append(self._flush_cloud_bucket())
+            start_ms = prev_sample_ms + 1 if prev_sample_ms is not None and prev_sample_ms < timestamp else timestamp
+            emitted = {**row, "window_start_ms": start_ms}
+            self._cloud_anchor = emitted
+            cloud_rows.append(emitted)
+        else:
+            weight_ms = max(1, timestamp - prev_sample_ms) if prev_sample_ms is not None else max(1, int(seconds * 1000))
+            if self._cloud_bucket is None:
+                start_ms = prev_sample_ms + 1 if prev_sample_ms is not None and prev_sample_ms < timestamp else timestamp
+                self._cloud_bucket = {
+                    "window_start_ms": start_ms, "weighted_power": 0.0, "duration_ms": 0,
+                    "sum_v": 0.0, "sum_i": 0.0, "frames": 0, "observed_s": 0.0, "count": 0, "last_row": row,
+                }
+            b = self._cloud_bucket
+            b["weighted_power"] += metrics["power_w"] * weight_ms
+            b["duration_ms"] += weight_ms
+            b["sum_v"] += metrics["voltage_v"]
+            b["sum_i"] += metrics["current_a"]
+            b["frames"] += frames
+            b["observed_s"] += seconds
+            b["count"] += 1
+            b["last_row"] = row
+            active = metrics["power_w"] > wash["off_w"]
+            interval_ms = int((cloud_cfg.get("active_upload_seconds", 10) if active else cloud_cfg.get("idle_upload_seconds", 30)) * 1000)
+            cloud_rows = [self._flush_cloud_bucket()] if timestamp - self._cloud_anchor["timestamp_ms"] >= interval_ms else []
+
         self.status.update(connection="receiving", note="validated_frame_window" if eligible else "measurement_or_cycle_rules_not_confirmed",
                            last_valid_measurement_ms=timestamp, measurement_quality=row["quality"],
-                           last_good_at_ms=timestamp,
+                           last_good_at_ms=timestamp, session_energy_kwh=row["session_energy_kwh"],
                            configured_frame_coverage=coverage, frames_in_window=frames, **metrics)
-        self.save(reading=row, events=events)
+        self.save(reading=row, events=events, cloud_readings=cloud_rows)
 
 
 class RawWriter:
@@ -311,9 +413,6 @@ class DeviceWorker:
                                     try:
                                         values = measure(event, self.device["calibration"])
                                     except ValueError:
-                                        self.processor.boundary("invalid_adc_or_power")
-                                        totals, frames, start = {}, 0, time.monotonic()
-                                        last_wall = time.time()
                                         continue
                                     for key, value in values.items():
                                         if value is not None:

@@ -122,7 +122,7 @@ async function energy(db: D1Database, device: string, start: number, end: number
       SELECT MIN(timestamp,?5)-MAX(prev,?4) AS duration, quality,
         CASE WHEN energy IS NOT NULL AND prev_energy IS NOT NULL
           THEN (energy-prev_energy)/(timestamp-prev) ELSE (power+prev_power)/7200000000.0 END AS rate,
-        CASE WHEN energy IS NULL OR prev_energy IS NULL THEN 1 ELSE 0 END AS estimate
+        CASE WHEN quality='reference' OR energy IS NULL OR prev_energy IS NULL THEN 1 ELSE 0 END AS estimate
       FROM ordered WHERE ${continuous} AND timestamp>?4 AND prev<?5
     )
     SELECT SUM(duration*rate) AS kwh,COALESCE(SUM(duration),0) AS covered,

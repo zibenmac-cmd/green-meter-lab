@@ -14,3 +14,16 @@ test('reference power cannot claim a metered counter and no timezone is rejected
 test('CSV preserves reference quality, null counter and commas in labels',()=>{const row=r(0,300),parsed=csvRows(toCSV([row]));assert.equal(parsed[0].power,300);assert.equal(parsed[0].quality,'reference');assert.equal(parsed[0].energy,null);assert.throws(()=>csvRows('device_id,timestamp,power_w\nm,2026-10-25T12:00:00Z,'),/功率无效/)});
 test('invalid dates and long ranges are rejected',()=>{assert.throws(()=>dateRange('2026-02-30','2026-03-01'));assert.throws(()=>dateRange('2026-01-01','2026-03-01'));assert.throws(()=>dateRange('','2026-10-25'))});
 test('demonstration is deterministic, distinct from actual records and has unique timestamps',()=>{const d=demoData(t,7);assert.equal(new Set(d.rows.map(r=>r.device_id+'|'+r.timestamp)).size,d.rows.length);const s=analyseRows(d.rows,d.appliances,dayKey(t-6*86400000),dayKey(t));assert.ok(s.kwh>0);assert.ok(s.appliances.find(a=>a.id==='computer').peak<1000);assert.ok(recommendations(s).some(x=>x.type==='goal'&&x.detail.includes('情景估算')))});
+test('downsampled gateway rows preserve exact 1s energy via estimated_energy_kwh and rule state_source',()=>{
+ const rows=validateRows([
+  {device_id:'washer-01',timestamp:new Date(t).toISOString(),session_id:'s1',estimated_power_w:2,estimated_energy_kwh:0,quality:'reference',state:'standby',state_source:'rule'},
+  {device_id:'washer-01',timestamp:new Date(t+29000).toISOString(),session_id:'s1',estimated_power_w:2,estimated_energy_kwh:2*29/3600000,quality:'reference',state:'standby',state_source:'rule'},
+  {device_id:'washer-01',timestamp:new Date(t+30000).toISOString(),session_id:'s1',estimated_power_w:360,estimated_energy_kwh:(2*29+181)/3600000,quality:'reference',state:'running',state_source:'rule'},
+  {device_id:'washer-01',timestamp:new Date(t+40000).toISOString(),session_id:'s1',estimated_power_w:360,estimated_energy_kwh:(2*29+181+3600)/3600000,quality:'reference',state:'running',state_source:'rule'},
+ ],t+50000);
+ assert.equal(rows[2].state_source,'rule');
+ const s=analyseRows(rows,appliances,'2026-10-25','2026-10-25',CONFIG);
+ assert.ok(Math.abs(s.kwh-(2*29+181+3600)/3600000)<1e-10);
+ assert.equal(s.reference_kwh,s.kwh);
+ assert.equal(csvRows(toCSV(rows))[0].energy,null);
+});

@@ -1,3 +1,2 @@
-"""GreenPower Raspberry Pi gateway. Python 3.11+, standard library only."""
-
-__version__ = "0.3.2"
+"""GreenPower Raspberry Pi gateway."""
+__version__ = "0.3.3"

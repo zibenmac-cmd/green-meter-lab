@@ -307,7 +307,9 @@ def save_profiles(path, config, socket_wifi, hotspot_wifi, *, offline=False):
     if network["socket_profile"] or network["hotspot_profile"]:
         raise ValueError("已保存两种连接配置，选择切换模式即可使用")
     staged = []
-    for mode, (ssid, password) in zip(NETWORK_MODES, (socket_wifi, hotspot_wifi), strict=True):
+    if len(NETWORK_MODES) != 2 or len((socket_wifi, hotspot_wifi)) != 2:
+        raise ValueError("expected two Wi-Fi profile tuples")
+    for mode, (ssid, password) in zip(NETWORK_MODES, (socket_wifi, hotspot_wifi)):
         identifier = str(uuid4())
         field = "hotspot_profile" if mode == "pi-hotspot" else "socket_profile"
         network[field] = identifier

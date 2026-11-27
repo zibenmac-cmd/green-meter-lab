@@ -57,11 +57,22 @@ def cloud_payload(rows):
             raise ValueError("mixed upload group")
     output = []
     for r in readings:
+        pilot_state = r.get("pilot_state", "unknown")
+        known_state = pilot_state in ("running", "standby", "off")
+        energy_kwh = r.get("session_energy_kwh")
         row = {"device_id": r["device_id"], "timestamp": iso(r["timestamp_ms"]),
-               "session_id": r["session_id"], "quality": r["quality"], "energy_kwh": None,
-               "appliance_id": r.get("appliance_id"), "state": "unknown", "state_source": "unknown",
+               "session_id": r["session_id"], "quality": r["quality"],
+               "energy_kwh": round(energy_kwh, 9) if r["quality"] == "calibrated" and energy_kwh is not None else None,
+               "appliance_id": r.get("appliance_id"),
+               "state": pilot_state if known_state else "unknown",
+               "state_source": "rule" if known_state else "unknown",
+               "voltage_v": round(r["voltage_v"], 2) if r.get("voltage_v") is not None else None,
+               "current_a": round(r["current_a"], 4) if r.get("current_a") is not None else None,
+               "power_factor": round(r["power_factor"], 4) if r.get("power_factor") is not None else None,
                "source": r["source"]}
-        row["power_w" if r["quality"] == "calibrated" else "estimated_power_w"] = r["power_w"]
+        if r["quality"] == "reference" and energy_kwh is not None:
+            row["estimated_energy_kwh"] = round(energy_kwh, 9)
+        row["power_w" if r["quality"] == "calibrated" else "estimated_power_w"] = round(r["power_w"], 3)
         output.append(row)
     return {"device_id": first["device_id"], "profile": first["profile"],
             "sample_rate_configured": first["sample_rate_configured"], "readings": output,
