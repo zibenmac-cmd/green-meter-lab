@@ -114,14 +114,15 @@ class Processor:
         if timestamp < 1_577_808_000_000:
             self.boundary("clock_not_set")
             return
-        expected = self.device["sample_rate_configured"] / 128 * seconds
+        pts = self.device.get("points_per_channel", 128)
+        expected = self.device["sample_rate_configured"] / pts * seconds
         coverage = frames/expected if expected else 0
         self.status.update(recent_received_frames=frames, configured_frame_coverage=coverage,
                            recent_reference_power_w=metrics["power_w"])
         if not good or frames < 4 or coverage < self.config["min_frame_fraction"]:
             self.boundary("insufficient_continuous_frames")
             return
-        if frames*128/self.device["sample_rate_configured"] > max(seconds, 1)*self.config["max_burst_seconds"]:
+        if frames*pts/self.device["sample_rate_configured"] > max(seconds, 1)*self.config["max_burst_seconds"]:
             self.boundary("possible_buffered_burst")
             return
         previous = self.status.get("last_valid_measurement_ms")
@@ -377,7 +378,7 @@ class DeviceWorker:
                         client.settimeout(5)
                         client.connect((self.device["host"], self.device["port"]))
                         client.settimeout(0.2)
-                        decoder = Decoder()
+                        decoder = Decoder(points=self.device.get("points_per_channel", 128))
                         self.processor.boundary("tcp_connection_opened")
                         if self.device["start_data_on_connect"] and not self.paused:
                             client.sendall(b"#")  # Data stream only, never relay power.
@@ -389,7 +390,7 @@ class DeviceWorker:
                         retry = 1
                         while not self.stop.is_set():
                             if self._commands(client):
-                                decoder, totals, frames = Decoder(), {}, 0
+                                decoder, totals, frames = Decoder(points=self.device.get("points_per_channel", 128)), {}, 0
                                 start = time.monotonic()
                                 last_wall = time.time()
                             try:

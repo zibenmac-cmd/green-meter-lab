@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 DEFAULT_DEVICE = {
     "id": "washer-01", "name": "1楼洗衣机01", "host": "192.168.1.2", "port": 8266,
-    "source_ip": "", "hotspot_host": "", "hotspot_port": 8266, "sample_rate_configured": 6400, "start_data_on_connect": False,
+    "source_ip": "", "hotspot_host": "", "hotspot_port": 8266, "sample_rate_configured": 6400, "points_per_channel": 128, "start_data_on_connect": False,
     "power_control_enabled": False, "relay_encoding": "manual_utf8", "appliance_id": None,
     "cloud_token_env": "",
     "calibration": {"confirmed": False, "sample_rate_verified": False, "freshness_verified": False,
@@ -134,6 +134,8 @@ def validate(c):
         number(d["sample_rate_configured"], 400, 20000, "sample rate")
         if type(d["port"]) is not int or type(d["sample_rate_configured"]) is not int:
             raise ValueError("port and configured sample rate must be integers")
+        if type(d["points_per_channel"]) is not int or d["points_per_channel"] not in (32, 128):
+            raise ValueError("points_per_channel must be 32 (YS8000 1600/3200Hz) or 128 (YS8000 6400Hz)")
         if not isinstance(d["name"], str) or not d["name"].strip() or len(d["name"]) > 80:
             raise ValueError("invalid device display name")
         if d["relay_encoding"] not in ("manual_utf8", "single_byte"):
@@ -232,4 +234,4 @@ def device_target(device, network):
 
 
 def profile(d):
-    return "adc-shape-v1|socket128|client|{}|{}|{}|128".format(d["host"], d["port"], d["sample_rate_configured"])
+    return "adc-shape-v1|socket128|client|{}|{}|{}|{}".format(d["host"], d["port"], d["sample_rate_configured"], d.get("points_per_channel", 128))

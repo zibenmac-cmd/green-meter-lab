@@ -10,8 +10,8 @@ from .network import config_lock, write_config
 from .protocol import Decoder, Frame, measure, raw_frame_stats
 
 
-def frames_from_bin(path):
-    decoder = Decoder()
+def frames_from_bin(path, points=128):
+    decoder = Decoder(points=points)
     frames = []
     with Path(path).open("rb") as source:
         while chunk := source.read(4096):
@@ -23,7 +23,7 @@ def frames_from_tcp(target, seconds=5.0):
     number(seconds, 1.0, 60.0, "calibration seconds")
     if not target["host"]:
         raise ValueError("设备尚未配置连接 IP")
-    decoder = Decoder()
+    decoder = Decoder(points=target.get("points_per_channel", 128))
     frames = []
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
         if target.get("source_ip"):
@@ -129,8 +129,9 @@ def run_calibration(config_path, *, device_id="", seconds=5.0, bin_path=None,
     device = next((d for d in devices if d["id"] == (device_id or devices[0]["id"])), None)
     if device is None:
         raise ValueError("找不到指定的设备编号")
+    pts = device.get("points_per_channel", 128)
     if bin_path is not None:
-        frames, elapsed = frames_from_bin(bin_path)
+        frames, elapsed = frames_from_bin(bin_path, points=pts)
     else:
         target = device_target(device, config.get("network", DEFAULT_NETWORK))
         frames, elapsed = frames_from_tcp(target, seconds=seconds)
@@ -138,7 +139,7 @@ def run_calibration(config_path, *, device_id="", seconds=5.0, bin_path=None,
     report = solve_calibration(device["calibration"], frames, empty=empty, watts=watts, volts=volts, amps=amps)
     report["device_id"] = device["id"]
     if elapsed is not None:
-        observed_hz = round(report["valid_frames"] * 128 / elapsed)
+        observed_hz = round(report["valid_frames"] * pts / elapsed)
         configured_hz = device["sample_rate_configured"]
         rate_ratio = observed_hz / configured_hz if configured_hz else 0.0
         report["observed_sample_rate_hz"] = observed_hz

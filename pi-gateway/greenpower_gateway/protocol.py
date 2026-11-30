@@ -57,9 +57,19 @@ class Gap:
     failures: int = 0
 
 
+FRAME_SPECS = {
+    128: (b"\x68\x00\x02", 518, 512, 256),
+    32: (b"\x68\x80\x00", 134, 128, 64),
+}
+
+
 class Decoder:
     """Preserve the order of frames and loss boundaries in fragmented TCP streams."""
-    def __init__(self):
+    def __init__(self, points=128):
+        if points not in FRAME_SPECS:
+            raise ValueError("unsupported points_per_channel; expected 32 or 128")
+        self.points = points
+        self.header, self.frame_bytes, self.payload_bytes, self.word_count = FRAME_SPECS[points]
         self.buffer = bytearray()
         self.good = self.bad = self.discarded = 0
 
@@ -72,17 +82,18 @@ class Decoder:
             self.bad += 1
             return [Gap(n, 1)]
         result, cursor, skipped, failures = [], 0, 0, 0
+        payload_end = 3 + self.payload_bytes
         while len(self.buffer) - cursor >= 3:
-            if self.buffer[cursor:cursor + 3] != HEADER:
+            if self.buffer[cursor:cursor + 3] != self.header:
                 cursor += 1
                 skipped += 1
                 continue
-            if len(self.buffer) - cursor < FRAME_BYTES:
+            if len(self.buffer) - cursor < self.frame_bytes:
                 break
-            packet = self.buffer[cursor:cursor + FRAME_BYTES]
-            words = struct.unpack("<256h", packet[3:515])
-            expected = (512 + sum(x & 65535 for x in words)) & 65535
-            if packet[-1] != 0x11 or struct.unpack("<H", packet[515:517])[0] != expected:
+            packet = self.buffer[cursor:cursor + self.frame_bytes]
+            words = struct.unpack(f"<{self.word_count}h", packet[3:payload_end])
+            expected = (self.payload_bytes + sum(x & 65535 for x in words)) & 65535
+            if packet[-1] != 0x11 or struct.unpack("<H", packet[payload_end:payload_end + 2])[0] != expected:
                 cursor += 1
                 skipped += 1
                 failures += 1
@@ -92,9 +103,9 @@ class Decoder:
                 self.discarded += skipped
                 self.bad += failures
                 skipped = failures = 0
-            result.append(Frame(words[:128], words[128:]))
+            result.append(Frame(words[:self.points], words[self.points:]))
             self.good += 1
-            cursor += FRAME_BYTES
+            cursor += self.frame_bytes
         if skipped:
             result.append(Gap(skipped, failures))
             self.discarded += skipped
@@ -106,25 +117,30 @@ class Decoder:
 
 def encode_fixture(voltage, current):
     """Test fixture helper, never a device control command."""
-    if len(voltage) != 128 or len(current) != 128:
-        raise ValueError("128 samples per channel required")
+    n = len(voltage)
+    if n not in FRAME_SPECS or len(current) != n:
+        raise ValueError("32 or 128 samples per channel required")
+    header, _, payload_bytes, word_count = FRAME_SPECS[n]
     words = tuple(voltage) + tuple(current)
-    return HEADER + struct.pack("<256h", *words) + struct.pack("<H", (512 + sum(words)) & 65535) + b"\x11"
+    return header + struct.pack(f"<{word_count}h", *words) + struct.pack("<H", (payload_bytes + sum(x & 65535 for x in words)) & 65535) + b"\x11"
 
 
 def raw_frame_stats(frame):
-    """Per-cycle AC statistics for 128-point socket128 frames (1 cycle at 50 Hz / 6400 Hz)."""
+    """Per-cycle AC statistics for 32-point (1600Hz) or 128-point (6400Hz) YS8000 frames."""
+    n = len(frame.voltage)
+    if n not in FRAME_SPECS or len(frame.current) != n:
+        raise ValueError("unexpected frame channel length")
     if any(abs(x) >= 32760 for x in frame.voltage + frame.current):
         raise ValueError("ADC clipping")
-    mean_v = sum(frame.voltage) / 128
-    mean_i = sum(frame.current) / 128
+    mean_v = sum(frame.voltage) / n
+    mean_i = sum(frame.current) / n
     ac_v = [x - mean_v for x in frame.voltage]
     ac_i = [x - mean_i for x in frame.current]
-    v_adc_rms = math.sqrt(sum(x * x for x in ac_v) / 128)
+    v_adc_rms = math.sqrt(sum(x * x for x in ac_v) / n)
     if v_adc_rms <= 5:
         raise ValueError("voltage ADC signal too small")
-    i_adc_rms = math.sqrt(sum(x * x for x in ac_i) / 128)
-    vi_adc_mean = sum(a * b for a, b in zip(ac_v, ac_i)) / 128
+    i_adc_rms = math.sqrt(sum(x * x for x in ac_i) / n)
+    vi_adc_mean = sum(a * b for a, b in zip(ac_v, ac_i)) / n
     return {
         "mean_v": mean_v,
         "mean_i": mean_i,
@@ -136,14 +152,15 @@ def raw_frame_stats(frame):
 
 def measure(frame, calibration):
     stats = raw_frame_stats(frame)
+    n = len(frame.voltage)
     remove_dc = calibration.get("remove_dc", True)
     base_v = stats["mean_v"] if remove_dc else 0.0
     base_i = stats["mean_i"] if remove_dc else 0.0
     v = [(x - base_v - calibration["voltage_offset"]) * calibration["voltage_scale"] for x in frame.voltage]
     i = [(x - base_i - calibration["current_offset"]) * calibration["current_scale"] * calibration["current_sign"] for x in frame.current]
-    vrms = math.sqrt(sum(x*x for x in v) / 128)
-    irms = math.sqrt(sum(x*x for x in i) / 128)
-    power = sum(a*b for a, b in zip(v, i)) / 128
+    vrms = math.sqrt(sum(x*x for x in v) / n)
+    irms = math.sqrt(sum(x*x for x in i) / n)
+    power = sum(a*b for a, b in zip(v, i)) / n
     clamp_w = calibration.get("negative_clamp_w", 5.0)
     if not all(math.isfinite(x) for x in (vrms, irms, power)) or power < -clamp_w or power > 1_000_000:
         raise ValueError("invalid or negative power; verify channels, gain, zero and polarity")

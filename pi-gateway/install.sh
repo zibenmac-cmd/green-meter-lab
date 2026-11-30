@@ -25,7 +25,7 @@ if systemctl is-active --quiet greenpower-gateway; then
 fi
 cp -R "$package_root/greenpower_gateway" /opt/greenpower-gateway/
 chown -R root:root /opt/greenpower-gateway
-chmod -R go-w /opt/greenpower-gateway
+chmod -R a+rX,go-w /opt/greenpower-gateway
 install -m 0644 "$package_root/deploy/greenpower-gateway.service" /etc/systemd/system/greenpower-gateway.service
 install -m 0644 "$package_root/deploy/greenpower-network-boot.service" /etc/systemd/system/greenpower-network-boot.service
 if [[ ! -f /etc/greenpower-gateway/gateway.json ]]; then
