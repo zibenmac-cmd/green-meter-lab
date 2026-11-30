@@ -1,6 +1,7 @@
 import { authRoute, readEditors, saveEditors, sessionInfo, sha, type AuthEnv } from './auth';
 import{collectorAuthorized,collectorDevice,connectCollector,bindCollector,pairingCode,redeemCollector}from'./collector';
-import{bindPilot,editCycle,readPilot,syncPilot}from'./pilot';
+import{bindPilot,editCycle,readPilot,syncPilot,unbindPilot}from'./pilot';
+import{checkOfflineAlerts,publicAlertConfig,readAlertConfig,saveAlertConfig,testAlertWebhook}from'./alerts';
 import {publicAddressRedirect} from '../lib/public-address.mjs';
 import{campusRoute}from'./campus';
 import{scopeSQL}from'../lib/campus-v21.mjs';
@@ -54,7 +55,17 @@ export default{async fetch(req:Request,env:Env):Promise<Response>{const u=new UR
  const session=await sessionInfo(req,env);
  if(!session.authenticated)return json({error:'请先登录以访问真实数据'},401);
  const isOwner=session.role==='owner';
- if(path==='/api/pilot/binding'&&req.method==='PUT'){if(!isOwner)return json({error:'仅主管理员可修改洗衣机绑定'},403);return json(await bindPilot(env.DB,await body(req)));}
+ if(path==='/api/pilot/binding'&&['PUT','DELETE'].includes(req.method)){
+   if(!isOwner)return json({error:'仅主管理员可修改洗衣机绑定'},403);
+   const input=await body(req);
+   return json(req.method==='PUT'?await bindPilot(env.DB,input):await unbindPilot(env.DB,input.device_id));
+ }
+ if(path==='/api/pilot/alerts'||path==='/api/pilot/alerts/test'){
+   if(!isOwner)return json({error:'仅主管理员可管理掉线提醒'},403);
+   if(path.endsWith('/test')&&req.method==='POST')return json(await testAlertWebhook(env.DB,await body(req)));
+   if(path==='/api/pilot/alerts'&&req.method==='GET')return json(publicAlertConfig(await readAlertConfig(env.DB)));
+   if(path==='/api/pilot/alerts'&&req.method==='PUT')return json(publicAlertConfig(await saveAlertConfig(env.DB,await body(req))));
+ }
  if(path==='/api/pilot/members'){
    if(!isOwner)return json({error:'仅主管理员可管理协作成员'},403);
    if(req.method==='GET')return json({editors:await readEditors(env.DB)});
@@ -79,4 +90,6 @@ export default{async fetch(req:Request,env:Env):Promise<Response>{const u=new UR
  if(path==='/api/learning/train'&&req.method==='POST'){const b=await body(req),captures=await captureList(env),profile=String(b.profile||'');const m=train(captures,profile);await env.DB.prepare('INSERT INTO models_v2(id,profile,payload,created_at)VALUES(?,?,?,?)').bind(m.id,profile,JSON.stringify(m),now()).run();return json(m)}
  if(path==='/api/learning/export'&&req.method==='GET')return json({feature_version:FEATURE_VERSION,captures:await captureList(env),notes:'人工标注的独立采集段；不包含网关密钥，不代表计量标定'});
  return json({error:'接口不存在'},404);
- }catch(e){return json({error:e instanceof Error?e.message:'处理失败，请稍后重试'},400)}}};
+ }catch(e){return json({error:e instanceof Error?e.message:'处理失败，请稍后重试'},400)}},
+ async scheduled(_controller: ScheduledController, env: Env) { await checkOfflineAlerts(env.DB); }
+};

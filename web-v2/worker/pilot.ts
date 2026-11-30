@@ -4,6 +4,8 @@ import { collectorDevice } from './collector';
 const MAX_GAP = 60_000;
 const MIN_TIME = 1577808000000;
 const BINDING = 'washer_pilot';
+const BINDINGS = 'washer_pilots';
+const MAX_BINDINGS = 20;
 const states = ['off', 'standby', 'running', 'unknown'];
 const connections = ['not_connected', 'receiving', 'offline', 'quality_hold', 'collection_paused'];
 const programs = ['quick', 'standard', 'other'];
@@ -16,6 +18,20 @@ const endings = {
 
 export type PilotBinding = { device_id: string; name: string; bound_at: number };
 export type PilotViewer = { role: 'public' | 'editor' | 'owner'; email: string | null };
+export type PilotDeviceSummary = {
+  device_id: string;
+  name: string;
+  bound_at: number;
+  gateway_online: boolean | null;
+  collecting: boolean;
+  offline: boolean;
+  state: string;
+  state_source: string;
+  state_at: number | null;
+  power: number | null;
+  quality: string | null;
+  active_cycle_started_at: number | null;
+};
 type Cycle = {
   id: string; started_at: number; ended_at: number | null; event_at: number;
   outcome: string; source: string; program: string | null; updated_by?: string | null;
@@ -38,9 +54,42 @@ function identifier(value: unknown): string {
   return value;
 }
 
-async function readBinding(db: D1Database): Promise<PilotBinding | null> {
+async function readLegacyBinding(db: D1Database): Promise<PilotBinding | null> {
   const row = await db.prepare('SELECT value FROM settings_v2 WHERE id=?').bind(BINDING).first<{value: string}>();
   return row ? JSON.parse(row.value) : null;
+}
+
+async function bindingSnapshot(db: D1Database) {
+  const row = await db.prepare('SELECT value FROM settings_v2 WHERE id=?').bind(BINDINGS).first<{value: string}>();
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.value);
+      if (Array.isArray(parsed)) return { list: parsed as PilotBinding[], previous: row.value };
+    } catch {
+      // fall through to legacy
+    }
+  }
+  const legacy = await readLegacyBinding(db);
+  return { list: legacy ? [legacy] : [], previous: row?.value ?? null };
+}
+
+export async function readBindings(db: D1Database): Promise<PilotBinding[]> {
+  return (await bindingSnapshot(db)).list;
+}
+
+async function persistBindings(db: D1Database, list: PilotBinding[], previous: string | null) {
+  // The batch updates both representations together. A concurrent editor must reload.
+  const [write] = await db.batch([
+    db.prepare(`INSERT INTO settings_v2(id,value) VALUES(?,?)
+      ON CONFLICT(id) DO UPDATE SET value=excluded.value WHERE settings_v2.value IS ?`)
+      .bind(BINDINGS, JSON.stringify(list), previous),
+    list.length
+      ? db.prepare(`INSERT INTO settings_v2(id,value)
+          SELECT ?,json_extract(value,'$[0]') FROM settings_v2 WHERE id=? AND changes()>0
+          ON CONFLICT(id) DO UPDATE SET value=excluded.value`).bind(BINDING, BINDINGS)
+      : db.prepare('DELETE FROM settings_v2 WHERE id=? AND changes()>0').bind(BINDING),
+  ]);
+  if (!write.meta.changes) throw Error('洗衣机绑定已被更新，请刷新后重试');
 }
 
 export async function bindPilot(db: D1Database, data: any) {
@@ -49,11 +98,45 @@ export async function bindPilot(db: D1Database, data: any) {
   if (!name || name.length > 32) throw Error('请填写 1–32 个字符的洗衣机名称');
   const entry = await db.prepare('SELECT kind FROM devices_v21 WHERE id=?').bind(device).first<{kind: string}>();
   if (entry?.kind === 'floor') throw Error('请绑定单台洗衣机的插座编号');
-  const prior = await readBinding(db);
-  const binding = {device_id: device, name, bound_at: prior?.device_id === device ? prior.bound_at : Date.now()};
-  await db.prepare('INSERT INTO settings_v2(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
-    .bind(BINDING, JSON.stringify(binding)).run();
-  return binding;
+  const { list: current, previous } = await bindingSnapshot(db);
+  const idx = current.findIndex(b => b.device_id === device);
+  if (idx === -1 && current.length >= MAX_BINDINGS) throw Error(`最多绑定 ${MAX_BINDINGS} 台洗衣机`);
+  const binding: PilotBinding = {
+    device_id: device,
+    name,
+    bound_at: idx >= 0 ? current[idx].bound_at : Date.now(),
+  };
+  const next = idx >= 0 ? current.map((b, i) => (i === idx ? binding : b)) : [...current, binding];
+  await persistBindings(db, next, previous);
+  return { ...binding, bindings: next };
+}
+
+export async function unbindPilot(db: D1Database, deviceId: unknown) {
+  const device = collectorDevice(deviceId);
+  const { list: current, previous } = await bindingSnapshot(db);
+  const next = current.filter(b => b.device_id !== device);
+  if (next.length === current.length) throw Error('未找到该洗衣机绑定');
+  await persistBindings(db, next, previous);
+  return { bindings: next };
+}
+
+export function resolvePilotState(
+  collecting: boolean,
+  diagnostic: Status | null,
+  live: { timestamp?: number; power?: number; state?: string } | null,
+): { state: string; state_source: string; state_at: number | null } {
+  if (!collecting) return { state: 'unknown', state_source: 'unknown', state_at: null };
+  if (diagnostic?.state && diagnostic.state !== 'unknown') {
+    return { state: diagnostic.state, state_source: 'gateway_rule', state_at: diagnostic.state_at ?? null };
+  }
+  if (live?.state && ['off', 'standby', 'running'].includes(live.state)) {
+    return { state: live.state, state_source: 'live_rule', state_at: live.timestamp ?? null };
+  }
+  if (typeof live?.power === 'number' && Number.isFinite(live.power)) {
+    const inferred = live.power <= 1.0 ? 'off' : live.power <= 15.0 ? 'standby' : 'running';
+    return { state: inferred, state_source: 'power_fallback', state_at: live.timestamp ?? null };
+  }
+  return { state: 'unknown', state_source: 'unknown', state_at: null };
 }
 
 export async function syncPilot(db: D1Database, device: string, data: any) {
@@ -157,34 +240,54 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
   const now = Date.now();
   const date = query.get('date') || dayKey(now);
   const {start,end} = dateRange(date,date);
-  const binding = await readBinding(db);
-  if (!binding) return { binding, date, now, viewer };
+  const bindings = await readBindings(db);
+  if (!bindings.length) return { binding: null, devices: [], date, now, viewer };
+  const requestedDevice = query.get('device');
+  const binding = requestedDevice === null ? bindings[0] : bindings.find(item => item.device_id === requestedDevice);
+  const rows = (await db.prepare(`
+    SELECT ids.value AS device_id, r.reported_at, r.received_at AS reported_received, r.payload AS report,
+      l.received_at AS live_received, l.payload AS live,
+      (SELECT id||':'||event_at FROM pilot_wash_cycles
+        WHERE device_id=ids.value ORDER BY started_at DESC LIMIT 1) AS cycle_update,
+      (SELECT CASE WHEN outcome='active' THEN started_at END FROM pilot_wash_cycles
+        WHERE device_id=ids.value ORDER BY started_at DESC LIMIT 1) AS active_cycle_started_at
+    FROM json_each(?) AS ids
+    LEFT JOIN pilot_gateway_status r ON r.device_id=ids.value
+    LEFT JOIN live_v2 l ON l.device_id=ids.value
+  `).bind(JSON.stringify(bindings.map(item => item.device_id))).all<{
+    device_id: string; reported_at: number | null; reported_received: number | null; report: string | null;
+    live_received: number | null; live: string | null; cycle_update: string | null; active_cycle_started_at: number | null;
+  }>()).results;
+  const byDevice = new Map(rows.map(row => [row.device_id, row]));
+  const snapshots = bindings.map(item => {
+    const row = byDevice.get(item.device_id);
+    const live = row?.live ? JSON.parse(row.live) : null;
+    const diagnostic: Status | null = row?.report
+      ? {...JSON.parse(row.report), reported_at: row.reported_at, received_at: row.reported_received} : null;
+    const gateway_online = diagnostic ? now-diagnostic.reported_at<MAX_GAP && now-diagnostic.received_at<MAX_GAP : null;
+    const collecting = Boolean(live && now-live.timestamp<MAX_GAP && now-(row?.live_received ?? 0)<MAX_GAP &&
+      (!diagnostic || (gateway_online && diagnostic.connection==='receiving' && diagnostic.collected_at && now-diagnostic.collected_at<MAX_GAP)));
+    const summary: PilotDeviceSummary = {
+      ...item, gateway_online, collecting, ...resolvePilotState(collecting, diagnostic, live),
+      offline: gateway_online===false || diagnostic?.connection==='offline' ||
+        (!diagnostic && Boolean(row?.live_received) && !collecting),
+      power: collecting ? live.power ?? null : null, quality: collecting ? live.quality ?? null : null,
+      active_cycle_started_at: row?.active_cycle_started_at ?? null,
+    };
+    return { summary, live, diagnostic, row };
+  });
+  const devices = snapshots.map(item => item.summary);
+  if (!binding) return { binding: null, devices, date, now, viewer };
   const device = binding.device_id;
   const since = query.get('cycle');
-  const [reported, latest, latestCycle] = await Promise.all([
-    db.prepare('SELECT * FROM pilot_gateway_status WHERE device_id=?').bind(device)
-      .first<{reported_at:number;received_at:number;payload:string}>(),
-    db.prepare('SELECT payload,received_at FROM live_v2 WHERE device_id=?').bind(device)
-      .first<{payload:string;received_at:number}>(),
-    db.prepare('SELECT id,event_at FROM pilot_wash_cycles WHERE device_id=? ORDER BY started_at DESC LIMIT 1')
-      .bind(device).first<{id:string;event_at:number}>(),
-  ]);
-  const live = latest ? JSON.parse(latest.payload) : null;
-  const diagnostic: Status | null = reported ? {...JSON.parse(reported.payload), reported_at:reported.reported_at, received_at:reported.received_at} : null;
-  const gateway_online = diagnostic ? now-diagnostic.reported_at<MAX_GAP && now-diagnostic.received_at<MAX_GAP : null;
-  const collecting = Boolean(live && now-live.timestamp<MAX_GAP && now-(latest?.received_at ?? 0)<MAX_GAP &&
-    (!diagnostic || (gateway_online && diagnostic.connection==='receiving' && diagnostic.collected_at && now-diagnostic.collected_at<MAX_GAP)));
+  const {summary: selected, live, diagnostic, row} = snapshots.find(item => item.summary.device_id===device)!;
   const isManager = viewer.role !== 'public';
   const summary = {
-    binding,date,now,viewer,
-    last_cycle_update: latestCycle ? latestCycle.id+':'+latestCycle.event_at : null,
+    ...selected, binding, devices, date, now, viewer,
+    last_cycle_update: row?.cycle_update ?? null,
     live: live ? {timestamp:live.timestamp, power:live.power, quality:live.quality, session_id:live.session_id} : null,
-    gateway_online, collecting,
-    state: collecting ? diagnostic?.state ?? 'unknown' : 'unknown',
-    state_source: collecting && diagnostic?.state && diagnostic.state!=='unknown' ? 'gateway_rule' : 'unknown',
-    state_at: collecting ? diagnostic?.state_at ?? null : null,
-    relay: gateway_online ? diagnostic?.relay ?? 'unknown' : 'unknown',
-    ...(isManager ? { diagnostic, last_cloud_reading_at: latest?.received_at ?? null } : {}),
+    relay: selected.gateway_online ? diagnostic?.relay ?? 'unknown' : 'unknown',
+    ...(isManager ? { diagnostic, last_cloud_reading_at: row?.live_received ?? null } : {}),
   };
   if(query.get('live')==='1') return summary;
   const [stats, chart, recent, requested] = await Promise.all([
@@ -196,21 +299,22 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
   ]);
   const cycle = requested ?? recent.results[0] ?? null;
   const cycleEnd = cycle ? Math.min(cycle.ended_at ?? now,cycle.started_at+DAY) : 0;
+  const visibleCycle = ({updated_by, ...fields}: Cycle) => isManager ? {...fields, updated_by} : fields;
   const detail = cycle ? {
-    ...cycle,
+    ...visibleCycle(cycle),
     energy: await energy(db,device,cycle.started_at,cycleEnd),
     chart: await series(db,device,cycle.started_at,cycleEnd,60_000),
-    marks: (await db.prepare('SELECT timestamp,phase,updated_by FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? ORDER BY timestamp LIMIT 100')
+    marks: (await db.prepare(`SELECT timestamp,phase${isManager?',updated_by':''} FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? ORDER BY timestamp LIMIT 100`)
       .bind(device,cycle.id).all()).results,
   } : null;
-  return {...summary, stats, chart, list:recent.results, cycle:detail};
+  return {...summary, stats, chart, list:recent.results.map(visibleCycle), cycle:detail};
 }
 
 export async function editCycle(db: D1Database, data: any, actorEmail: string | null = null) {
-  const binding = await readBinding(db);
-  if (!binding) throw Error('请先绑定洗衣机');
-  const device = binding.device_id;
-  if (data.device_id !== device) throw Error('洗衣机绑定已变化，请刷新后重试');
+  const bindings = await readBindings(db);
+  if (!bindings.length) throw Error('请先绑定洗衣机');
+  const device = collectorDevice(data.device_id);
+  if (!bindings.some(binding => binding.device_id === device)) throw Error('洗衣机绑定已变化，请刷新后重试');
   const now = Date.now();
   if (data.action === 'create') {
     const start = validateTime(data.started_at,now);

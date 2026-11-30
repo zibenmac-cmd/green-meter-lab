@@ -21,6 +21,9 @@
   "observability": {
     "enabled": true
   },
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
   "vars": {
     "APP_NAME": "绿电实验室"
   }

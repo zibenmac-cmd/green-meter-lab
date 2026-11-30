@@ -1,22 +1,27 @@
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
-import { Activity, ArrowDownToLine, ArrowRight, Clock3, Cloud, Copy, KeyRound, LockKeyhole, Menu, Plug, Users, WashingMachine, Zap } from 'lucide-react';
+import { Activity, ArrowDownToLine, ArrowRight, Clock3, Cloud, Copy, KeyRound, LockKeyhole, Menu, Plug, QrCode, Users, WashingMachine, Zap } from 'lucide-react';
 import { dayKey, ZONE } from '../lib/energy-v2.mjs';
 import AdminSignIn, { authStatusPath, type AuthStatus } from './admin-sign-in';
 import PilotSidebar, { pilotSection, type PilotSection } from './pilot-nav';
+import { AlertSettingsPanel, WasherSticker } from './pilot-tools';
 import './pilot.css';
 
 type Request = (path: string, method?: string, data?: unknown) => Promise<any>;
 type Point = { first: number; last: number; power: number; quality: string; segment: number };
 type ChartData = { points: Point[]; truncated: boolean };
 type Energy = { kwh: number | null; covered_seconds: number; missing_seconds: number; reference: boolean; estimated: boolean };
-type Binding = { name: string; device_id: string };
+type Binding = { name: string; device_id: string; bound_at?: number };
+type Device = Binding & { gateway_online: boolean | null; collecting: boolean; state: string; offline?: boolean;
+  state_at: number | null; active_cycle_started_at: number | null; power: number | null; quality: string | null };
+
 type Cycle = {
   id: string; started_at: number; ended_at: number | null; source: string; outcome: string; program: string | null; updated_by?: string | null;
 };
 type Detail = Cycle & { energy: Energy; chart: ChartData; marks: {timestamp: number; phase: string; updated_by?: string | null}[] };
 type Viewer = { role: 'public' | 'editor' | 'owner'; email: string | null };
 type Report = {
-  binding: Binding | null; date: string; now: number; viewer?: Viewer;
+  binding: Binding | null; date: string; now: number; viewer?: Viewer; devices?: Device[];
+  active_cycle_started_at?: number | null; state_source?: string; offline?: boolean;
   live?: {timestamp: number; power: number; quality: string; session_id: string} | null;
   stats?: Energy; chart?: ChartData; cycle?: Detail | null; list?: Cycle[];
   collecting?: boolean; gateway_online?: boolean | null; state?: string; state_at?: number | null; relay?: string;
@@ -26,7 +31,12 @@ type Report = {
 };
 const programs: Record<string,string> = { quick:'快洗', standard:'标准', other:'其他' };
 const phases: Record<string,string> = { wash:'洗涤', rinse:'漂洗', spin:'脱水', other:'其他' };
-const operation: Record<string,string> = { off:'关闭', standby:'待机', running:'运行中', unknown:'未知' };
+function availability(state?: string, online?: boolean | null, hasStatus = false) {
+  if (online === false) return { label:'设备离线', tone:'offline' };
+  if (state==='off'||state==='standby') return { label:'空闲可用', tone:'idle' };
+  if (state==='running') return { label:'运行中', tone:'running' };
+  return { label:hasStatus?'等待有效读数':'状态未知', tone:'pending' };
+}
 const outcome: Record<string,string> = { active:'进行中', suspected_finished:'疑似结束', interrupted:'采集已中断', complete:'已结束' };
 const number = (value: number | null | undefined, digits=2) => value == null ? '—' : value.toLocaleString('zh-CN',{maximumFractionDigits:digits});
 const time = (value: number | null | undefined) => value == null ? '暂无' : new Date(value).toLocaleTimeString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit'});
@@ -96,13 +106,13 @@ function PowerChart({chart, start, end, marks=[], onPickTime}: {
   </>;
 }
 
-function BindingForm({binding, save}: {binding: Binding | null;save: (data:Binding)=>void}) {
+function BindingForm({binding, save, busy}: {binding: Binding | null;save: (data:Binding)=>void;busy: boolean}) {
   const [device,setDevice]=useState(binding?.device_id ?? '');
   const [name,setName]=useState(binding?.name ?? '洗衣机 01');
   return <form className="pilot-form" onSubmit={e=>{e.preventDefault();save({device_id:device.trim(),name:name.trim()});}}>
-    <label>插座设备编号<input required value={device} onChange={e=>setDevice(e.target.value)} pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}" placeholder="washer-01"/></label>
+    <label>插座设备编号<input readOnly={!!binding} required value={device} onChange={e=>setDevice(e.target.value)} pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}" placeholder="washer-01"/></label>
     <label>显示名称<input required value={name} onChange={e=>setName(e.target.value)} maxLength={32}/></label>
-    <button className="pilot-button pilot-primary">保存绑定</button>
+    <button className="pilot-button pilot-primary" disabled={busy}>{binding?'保存名称':'新增洗衣机'}</button>
   </form>;
 }
 
@@ -211,22 +221,37 @@ export default function Pilot({api}: {api:Request}) {
   const [message,setMessage]=useState('');
   const [error,setError]=useState('');
   const [cycleId,setCycleId]=useState('');
+  const [deviceId,setDeviceId]=useState(()=>new URLSearchParams(location.search).get('device')||'');
+  const [bindingEdit,setBindingEdit]=useState<Binding|null>(null);
+  const [sticker,setSticker]=useState<Binding|null>(null);
   const [pickedTime,setPickedTime]=useState('');
   const [editors,setEditors]=useState<string[]>([]);
   const [tick,setTick]=useState(0);
   const [busy,setBusy]=useState(false);
   const sample=mode==='demo';
-  const role=data?.viewer?.role ?? (auth ? 'owner' : 'public');
+  const role=data?.viewer?.role ?? 'public';
   const isOwner=auth && role==='owner';
   const manage=section==='management'&&auth&&!sample;
   const needsLogin=!auth&&!sample&&(login||section==='management');
 
   useEffect(()=>{
-    const readSection=()=>setSection(pilotSection());
-    window.addEventListener('popstate',readSection);
+    const readSection=()=>{
+      setSection(pilotSection());
+      const requested=new URLSearchParams(location.search).get('device')||'';
+      setDeviceId(prior=>{
+        return requested===prior?prior:requested;
+      });
+    };
+    const back=()=>{
+      readSection();
+      setCycleId('');
+      setPickedTime('');
+      setData(null);
+    };
+    window.addEventListener('popstate',back);
     window.addEventListener('hashchange',readSection);
     return ()=>{
-      window.removeEventListener('popstate',readSection);
+      window.removeEventListener('popstate',back);
       window.removeEventListener('hashchange',readSection);
     };
   },[]);
@@ -271,7 +296,7 @@ export default function Pilot({api}: {api:Request}) {
     if(mode==='demo')return;
     let alive=true, inFlight=false, refreshChartAt=0;
     let lastCycleUpdate: string | null | undefined;
-    const query=new URLSearchParams({date,...(cycleId?{cycle:cycleId}:{})});
+    const query=new URLSearchParams({date,...(deviceId?{device:deviceId}:{}),...(cycleId?{cycle:cycleId}:{})});
     async function load() {
       if(inFlight)return;
       inFlight=true;
@@ -296,7 +321,7 @@ export default function Pilot({api}: {api:Request}) {
     void load();
     const interval=setInterval(load,10_000);
     return ()=>{alive=false;clearInterval(interval);};
-  },[api,auth,mode,date,cycleId,tick]);
+  },[api,auth,mode,date,deviceId,cycleId,tick]);
   useEffect(()=>{
     if(!manage||!isOwner)return;
     let alive=true;
@@ -319,6 +344,26 @@ export default function Pilot({api}: {api:Request}) {
   const sameDay=report?.date===date;
   const chartStart=Date.parse(date+'T00:00:00+08:00');
   const current=report?.state ?? 'unknown';
+  const devices=report?.devices??[];
+  const status=availability(current, report?.offline || diagnostic?.connection==='offline' ? false : report?.gateway_online, !!report?.live);
+  const firstObserved=useRef<{key:string; start:number}|null>(null);
+  const [runMinutes,setRunMinutes]=useState<number|null>(null);
+  const observedAt=report?.active_cycle_started_at??report?.state_at;
+  useEffect(()=>{
+    if(current!=='running'||!binding?.device_id||observedAt==null){
+      firstObserved.current=null;
+      setRunMinutes(null);
+      return;
+    }
+    const stable=report?.active_cycle_started_at!=null||report?.state_source==='gateway_rule';
+    const key=binding.device_id;
+    if(stable||firstObserved.current?.key!==key) firstObserved.current={key,start:observedAt};
+    const started=firstObserved.current.start;
+    const update=()=>setRunMinutes(Math.max(0,Math.floor((Date.now()-started)/60_000)));
+    update();
+    const timer=setInterval(update,15_000);
+    return()=>clearInterval(timer);
+  },[current,binding?.device_id,observedAt,report?.active_cycle_started_at,report?.state_source]);
   const cloud=report?.gateway_online==null?'未知':report.gateway_online?'在线':'离线';
   const relay=report?.relay==='on'?'供电中':report?.relay==='off'?'已断电':'未知';
   const collected=diagnostic?.collected_at??report?.live?.timestamp;
@@ -326,6 +371,17 @@ export default function Pilot({api}: {api:Request}) {
   const connected = report?.collecting ? '读数正常' : collected ? '读数中断' : '等待读数';
   const currentPhase=report?.state==='running'&&cycle?.outcome==='active'?cycle.marks.at(-1):null;
   const sidebarStatus=sample?'正在查看演示':report?.gateway_online==null?'树莓派状态未知':'树莓派'+cloud;
+
+  function selectDevice(next: string, clear = true) {
+    const url=new URL(location.href);
+    if(next)url.searchParams.set('device',next);
+    else url.searchParams.delete('device');
+    if(url.href!==location.href)history.pushState(null,'',url);
+    if(clear)setData(prior=>prior&&({...prior,binding:null,live:null,collecting:false,stats:undefined,
+      gateway_online:null,offline:false,state:'unknown',state_at:null,active_cycle_started_at:null,diagnostic:null,
+      last_cloud_reading_at:null,relay:undefined,cycle:null,list:undefined,chart:undefined}));
+    setDeviceId(next);setCycleId('');setPickedTime('');
+  }
 
   function navigate(next:PilotSection) {
     setMobileOpen(false);
@@ -384,17 +440,50 @@ export default function Pilot({api}: {api:Request}) {
         <h2><LockKeyhole size={17}/> 管理登录</h2>
         <AdminSignIn api={api} status={authStatus} layout="pilot" onSuccess={()=>{setAuth(true);setLogin(false);}}/>
       </section>}
-      <div className="pilot-page-title pilot-anchor" id={manage?'management':'overview'} tabIndex={-1}><div><h1>{manage?'监测管理':'洗衣机监测'}</h1><p>{binding?`${binding.name} · ${binding.device_id}`:'首台洗衣机用电试点'}{auth&&data?.viewer?.email?` · ${isOwner?'主管理员':'协作成员'}（${data.viewer.email}）`:!sample?' · 公开只读监测':''}</p></div></div>
+      <div className="pilot-page-title pilot-anchor" id={manage?'management':'overview'} tabIndex={-1}><div><h1>{manage?'监测管理':'洗衣机监测'}</h1><p>{binding?`${binding.name} · ${binding.device_id}`:'洗衣机用电试点'}{auth&&data?.viewer?.email?` · ${isOwner?'主管理员':'协作成员'}（${data.viewer.email}）`:!sample?' · 公开只读监测':''}</p></div></div>
+      {(devices.length>1||(!binding&&devices.length>0))&&<section className="pilot-device-group" aria-label="多台洗衣机状态">
+        <h2>全部洗衣机</h2>
+        <div className="pilot-device-wall">{devices.map(device=>{
+          const card=availability(device.state,device.offline?false:device.gateway_online,device.power!=null);
+          return <button key={device.device_id} type="button" className="pilot-device-card"
+            aria-pressed={device.device_id===binding?.device_id} onClick={()=>{if(device.device_id!==binding?.device_id)selectDevice(device.device_id);}}>
+            <span>{device.name}</span><strong data-tone={card.tone}>{card.label}</strong>
+            {device.collecting&&device.power!=null&&<small>{number(device.power,1)} W{device.quality==='reference'?'（参考）':''}</small>}
+          </button>;
+        })}</div>
+      </section>}
+      {!manage&&!sample&&!binding&&deviceId&&report&&<p className="pilot-banner">此设备链接暂无可用绑定，请选择其他洗衣机。</p>}
+      {sticker&&<WasherSticker key={sticker.device_id} device={sticker} close={()=>setSticker(null)}/>}
       {manage ? <>
         {isOwner&&<>
           <section className="pilot-panel">
             <h2>洗衣机绑定</h2>
             <p className="pilot-hint">使用树莓派配置里的插座设备编号（仅主管理员可修改）。</p>
-            <BindingForm key={binding?.device_id ?? 'new'} binding={binding??null} save={value=>void action(async()=>{
-              await api('/pilot/binding','PUT',value);setCycleId('');setTick(x=>x+1);setMessage('洗衣机已绑定');
+            {devices.length>0&&<ul className="pilot-binding-list">{devices.map(item=><li key={item.device_id}>
+              <span><strong>{item.name}</strong> <small>{item.device_id}</small></span>
+              <div className="pilot-actions">
+                <button className="pilot-button" onClick={()=>setBindingEdit(item)}>重命名</button>
+                <button className="pilot-button" onClick={()=>setSticker(item)}><QrCode size={16}/>生成本机二维码</button>
+                <button className="pilot-button" disabled={busy} onClick={()=>{
+                  if(!window.confirm(`移除「${item.name}」的网页绑定？历史记录会保留。`))return;
+                  void action(async()=>{
+                    const result=await api('/pilot/binding','DELETE',{device_id:item.device_id});
+                    if(bindingEdit?.device_id===item.device_id)setBindingEdit(null);
+                    if(binding?.device_id===item.device_id)selectDevice(result.bindings[0]?.device_id??'');
+                    setTick(x=>x+1);setMessage('洗衣机绑定已移除');
+                  });
+                }}>移除</button>
+              </div>
+            </li>)}</ul>}
+            <BindingForm busy={busy} key={bindingEdit?.device_id??'new'} binding={bindingEdit} save={value=>void action(async()=>{
+              if(!bindingEdit&&devices.some(item=>item.device_id===value.device_id))throw Error('该设备已绑定，请使用重命名。');
+              await api('/pilot/binding','PUT',value);
+              selectDevice(value.device_id);setBindingEdit(null);setTick(x=>x+1);setMessage('洗衣机绑定已保存');
             })}/>
+            {bindingEdit&&<button className="pilot-button pilot-edit-cancel" onClick={()=>setBindingEdit(null)}>取消重命名</button>}
           </section>
-          <CollectorKeyPanel defaultDevice={binding?.device_id??'washer-01'} api={api} busy={busy} notify={setMessage} setError={setError}/>
+          <AlertSettingsPanel api={api}/>
+          <CollectorKeyPanel key={binding?.device_id??'new'} defaultDevice={binding?.device_id??'washer-01'} api={api} busy={busy} notify={setMessage} setError={setError}/>
           <MembersPanel editors={editors} busy={busy} save={next=>void action(async()=>{
             const res=await api('/pilot/members','PUT',{editors:next});setEditors(res.editors);setMessage('协作成员名单已更新');
           })}/>
@@ -413,10 +502,13 @@ export default function Pilot({api}: {api:Request}) {
         {binding&&<section className="pilot-panel"><h2>补记洗程</h2><p className="pilot-hint">按现场记录填写开始和结束时间。保存后可在下方洗程曲线上直接点击时间点标注阶段。</p><ManualCycle save={saveCycle}/></section>}
       </> : <>
         <section className="pilot-hero" aria-label="运行与用电概览">
-          <div className="pilot-hero-state"><span className="pilot-overline"><WashingMachine size={17}/> 当前运行状态</span>
-            <strong><i className={current==='running'?'pilot-active':''}/>{operation[current]}</strong>
-            <p>{report?.state_at?`${sample?'示例':'规则判断'} · ${stamp(report.state_at)} 更新`:'等待有效状态上报'}</p>
+          <div className="pilot-hero-state" data-tone={status.tone}>
+            <span className="pilot-overline"><WashingMachine size={17}/> 当前运行状态</span>
+            <strong><i aria-hidden="true"/>{status.label}</strong>
+            {current==='running'&&runMinutes!==null&&<p className="pilot-elapsed">已洗 {runMinutes} 分钟</p>}
+            <p>{report?.state_at?`${sample?'示例':report.state_source==='power_fallback'?'按当前功率推断':'规则判断'} · ${stamp(report.state_at)} 更新`:'等待有效状态上报'}</p>
             {currentPhase&&<p>最近标注阶段 · {phases[currentPhase.phase]}</p>}
+            {binding&&!sample&&<button type="button" className="pilot-button pilot-sticker-button" onClick={()=>setSticker(binding)}><QrCode size={16}/>生成本机二维码</button>}
           </div>
           <div className="pilot-hero-energy"><span className="pilot-overline"><Zap size={17}/> {date===today?'今日用电':'当日用电'}</span>
             <strong>{number(stats?.kwh,3)} <small>kWh</small></strong>

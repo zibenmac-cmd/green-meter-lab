@@ -19,11 +19,21 @@ async function call(path, method='GET', body, status=200, token) {
 const publicPilot = await call('/pilot','GET',undefined,200);
 assert.equal(publicPilot.viewer?.role,'public');
 assert.equal(publicPilot.diagnostic,undefined);
+assert.deepEqual(publicPilot.devices,[]);
+await call('/pilot/alerts','GET',undefined,401);
+await call('/pilot/alerts','PUT',{enabled:false},401);
+await call('/pilot/alerts/test','POST',{},401);
+await call('/pilot/binding','DELETE',{device_id:device},401);
 await call('/pilot/binding','PUT',{device_id:device,name:'未登录尝试'},401);
 await call('/pilot/cycle','POST',{action:'create',device_id:device,started_at:Date.now()-60000},401);
 await call('/pilot/members','GET',undefined,401);
 await call('/auth/login','POST',{key:'local-washer-test-only'});
 assert.equal((await call('/pilot')).binding,null);
+assert.deepEqual(await call('/pilot/alerts'),{enabled:false,timeout_minutes:15,has_webhook:false});
+await call('/pilot/alerts','PUT',{enabled:true,webhook_url:'https://localhost/'},400);
+assert.deepEqual(await call('/pilot/alerts','PUT',{enabled:false,timeout_minutes:25}),{
+  enabled:false,timeout_minutes:25,has_webhook:false,
+});
 assert.equal((await call('/pilot')).viewer?.role,'owner');
 assert.deepEqual((await call('/pilot/members')).editors,[]);
 const {key} = await call('/collector/bind','POST',{device_id:device});
@@ -49,6 +59,14 @@ const data = {
 };
 assert.equal((await call('/ingest','POST',data,200,key)).inserted,1);
 assert.equal((await call('/ingest','POST',data,200,key)).duplicates,1);
+assert.equal((await call('/pilot?live=1')).state_source,'power_fallback');
+const second = 'washer-second-'+suffix;
+await call('/pilot/binding','PUT',{device_id:second,name:'第二台洗衣机'});
+assert.equal((await call('/pilot?live=1&device='+second)).binding.device_id,second);
+assert.deepEqual((await call('/pilot?live=1&device='+second)).devices.map(x=>[x.device_id,x.state]),[
+  [device,'running'],[second,'unknown'],
+]);
+await call('/pilot/cycle','POST',{action:'create',device_id:second,started_at:history,ended_at:history+90000});
 const id = 'cycle-'+suffix;
 const started = {event_type:'cycle_started',cycle_id:id,occurred_at_ms:present,started_at_ms:present-2000};
 const finished = {...started,event_type:'cycle_suspected_finished',occurred_at_ms:present+3000,ended_at_ms:present+2000};
@@ -79,6 +97,11 @@ pilot = await call('/pilot?live=1');
 assert.equal(pilot.gateway_online,true);
 assert.equal(pilot.collecting,false);
 assert.equal(pilot.state,'unknown');
+assert.equal(pilot.offline,true);
 assert.equal(pilot.stats,undefined);
 await call('/pilot/cycle','POST',{action:'create',device_id:device,started_at:history,ended_at:history+90000});
+await call('/pilot/binding','DELETE',{device_id:second});
+const remaining=await call('/pilot?live=1&device='+second);
+assert.equal(remaining.binding,null);
+assert.deepEqual(remaining.devices.map(item=>item.device_id),[device]);
 console.log('Pilot integration passed: privacy, backward-compatible ingest, missing intervals, deduplication, wash labels, gateway/collector separation.');
