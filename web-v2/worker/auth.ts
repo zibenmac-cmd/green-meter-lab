@@ -12,12 +12,42 @@ export interface AuthEnv {
 const SESSION_SECONDS = 8 * 60 * 60;
 const CHALLENGE_SECONDS = 5 * 60;
 const CHALLENGE_PREFIX = 'google-login:';
+export const EDITORS_SETTING_ID = 'pilot_editors';
+const EMAIL_RE = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
 const encoder = new TextEncoder();
 const googleKeys = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'), {
   timeoutDuration: 5000,
   cooldownDuration: 5000,
 });
 type GoogleIdentity = { sub: string; email: string };
+export type SessionRole = 'owner' | 'editor';
+export type SessionInfo = { authenticated: boolean; role: SessionRole | null; email: string | null };
+
+export async function readEditors(db: D1Database): Promise<string[]> {
+  try {
+    const row = await db.prepare('SELECT value FROM settings_v2 WHERE id=?').bind(EDITORS_SETTING_ID).first<{value: string}>();
+    if (!row) return [];
+    const parsed = JSON.parse(row.value);
+    if (!Array.isArray(parsed)) return [];
+    return [...new Set(parsed.filter((x): x is string => typeof x === 'string').map(x => x.trim().toLowerCase()).filter(x => EMAIL_RE.test(x)))];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveEditors(db: D1Database, input: unknown): Promise<string[]> {
+  if (!Array.isArray(input)) throw Error('成员列表格式无效');
+  const cleaned = [...new Set(input.map(item => {
+    if (typeof item !== 'string') throw Error('邮箱格式无效');
+    const email = item.trim().toLowerCase();
+    if (!EMAIL_RE.test(email) || email.length > 120) throw Error(`邮箱格式无效：${item}`);
+    return email;
+  }))];
+  if (cleaned.length > 50) throw Error('最多添加 50 位协作成员');
+  await db.prepare('INSERT INTO settings_v2(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
+    .bind(EDITORS_SETTING_ID, JSON.stringify(cleaned)).run();
+  return cleaned;
+}
 
 export const sha = async (value: string) => Array.from(
   new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(value))),
@@ -73,23 +103,38 @@ async function session(secret: string, identity?: GoogleIdentity) {
   return cookieHeader('gml_session',value+'.'+base64(signature),SESSION_SECONDS);
 }
 
-export async function authorized(req: Request, env: AuthEnv, googleRequired=false) {
+export async function sessionInfo(req: Request, env: AuthEnv, googleRequired=false): Promise<SessionInfo> {
+  const none: SessionInfo = { authenticated: false, role: null, email: null };
   const config = settings(env);
-  if (!env.SESSION_SECRET) return false;
+  if (!env.SESSION_SECRET) return none;
   const value = cookieValue(req,'gml_session');
-  if (!value || value.length>4096 || !/^[\w-]+\.[\w-]+$/.test(value)) return false;
+  if (!value || value.length>4096 || !/^[\w-]+\.[\w-]+$/.test(value)) return none;
   try {
     const [payload,signature] = value.split('.');
     const valid = await crypto.subtle.verify('HMAC',await hmac(env.SESSION_SECRET),fromBase64(signature),encoder.encode(payload));
-    if (!valid) return false;
+    if (!valid) return none;
     const claim = JSON.parse(new TextDecoder().decode(fromBase64(payload)));
-    if (!(typeof claim.exp==='number' && claim.exp>Date.now())) return false;
-    if (!claim.google) return !googleRequired && !config.googleOnly && config.passwordConfigured;
-    return (config.googleOnly || config.googlePreview) && config.googleConfigured &&
-      typeof claim.google.sub==='string' && config.members.has(claim.google.email);
+    if (!(typeof claim.exp==='number' && claim.exp>Date.now())) return none;
+    if (!claim.google) {
+      return !googleRequired && !config.googleOnly && config.passwordConfigured
+        ? { authenticated: true, role: 'owner', email: null }
+        : none;
+    }
+    if (!(config.googleOnly || config.googlePreview) || !config.googleConfigured || typeof claim.google.sub!=='string') {
+      return none;
+    }
+    const email = typeof claim.google.email === 'string' ? claim.google.email.toLowerCase() : '';
+    if (config.members.has(email)) return { authenticated: true, role: 'owner', email };
+    const editors = await readEditors(env.DB);
+    if (editors.includes(email)) return { authenticated: true, role: 'editor', email };
+    return none;
   } catch {
-    return false;
+    return none;
   }
+}
+
+export async function authorized(req: Request, env: AuthEnv, googleRequired=false) {
+  return (await sessionInfo(req, env, googleRequired)).authenticated;
 }
 
 async function allowAttempt(req: Request, env: AuthEnv, prefix: string, windowMs: number, limit: number) {
@@ -161,8 +206,9 @@ export async function authRoute(req: Request, env: AuthEnv, path: string, body: 
   }
   const email=typeof token.email==='string'?token.email.toLowerCase():'';
   const authoritative=email.endsWith('@gmail.com') || (typeof token.hd==='string' && token.hd.length>0);
-  if (token.email_verified!==true || !authoritative || !config.members.has(email)) {
-    return reply({error:'此 Google 账号未获管理权限，请使用已授权的 Gmail 或 Google Workspace 账号'},403);
+  const editors = await readEditors(env.DB);
+  if (token.email_verified!==true || !authoritative || (!config.members.has(email) && !editors.includes(email))) {
+    return reply({error:'此 Google 账号未获管理权限，请联系主管理员在后台添加授权邮箱'},403);
   }
   const consumed=await env.DB.prepare("DELETE FROM settings_v2 WHERE id=? AND value=? AND CAST(json_extract(value,'$.exp') AS INTEGER)>? RETURNING id")
     .bind(id,candidate!.value,Date.now()).first<{id:string}>();

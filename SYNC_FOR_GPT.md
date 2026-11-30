@@ -61,7 +61,25 @@ git -C /Users/ahaoxiao/Documents/Codex/2026-10-05/new-chat/work/antigravity-gree
 
 ---
 
-## 四、后续待推进事项（供协同决策）
+## 四、2026-11-30 联调与方案三更新
 
-1. 如确认采用本版 `0.3.3` 网关与 `web-v2` 改动，可将 `pi-gateway/` 打包为 `outputs/绿电实验室树莓派网关-0.3.3(.zip)` 并同步回 `outputs/绿电实验室Web版-2.0` 后执行 Wrangler 部署。
-2. 之前讨论的其余第一阶段优化项（如：① 上传失败分段诊断落盘并透传网页、② 开通云同步前历史记录补入队列、③ 移除 HDMI/VPN 自动切热点守护及放宽洗程内短时断连容忍度）暂未改动，可按优先级继续推进。
+1. **树莓派 5 + YS8000 实物全链路联调通过（`25e29a7`、`ebbd4ed`）**：
+   - 实物插座实际参数与早期文档存在差异：AP 为 `iSocket`，TCP 地址为 `192.168.1.1:8266`，协议为 **1600 Hz / 32 点每通道**（帧头 `68 80 00`，134 字节/帧，约 50.6 fps）。
+   - 已在 `pi-gateway` 中新增 `points_per_channel: 32 | 128` 兼容支持（保持 `adc-shape-v1|socket128|client|...|1600|32` 前缀向后兼容），并在 `install.sh` 中禁用 `greenpower-vpn-display.timer` 及修复 `chmod -R a+rX,go-w`。
+   - 树莓派 5 实物已部署 `0.3.3` 并接入真实插座与 Cloudflare 生产端，实测电吹风冷风一档读数稳定（`V ≈ 224.9 V`、`I ≈ 0.78 A`、`P ≈ 159 W`、`PF ≈ 0.906`、0 校验失败、`outbox` 正常清零）。
+2. **网页版 `web-v2` 方案三：公开只读观测 + 两级 Google 管理员权限 + 标注人留痕**：
+   - **公开只读 `/washer`（`GET /api/pilot`）**：未登录访客可直接查看洗衣机实时状态、当日电量、功率曲线和洗程记录；云端自动隐藏 `diagnostic` 与 `last_cloud_reading_at` 等内部诊断字段。
+   - **两级权限（`worker/auth.ts`、`worker/index.ts`、`web/pilot.tsx`）**：
+     - **主管理员（`owner`）**：由环境变量 `GOOGLE_ADMIN_EMAILS` 指定，拥有全部管理权限，新增 `/washer#management` 内的「协作成员管理」面板（读写 D1 `settings_v2['pilot_editors']`）和「采集口令签发」面板。
+     - **协作成员（`editor`）**：由主管理员在网页后台动态添加/移除 Google 邮箱，支持查看设备诊断、标注洗程程序与阶段、导出 CSV；访问绑定/成员管理/采集口令/全局设置接口返回 `403`。移除后已有会话立即失效。
+   - **标注体验与审计留痕（`migrations/0004_pilot_audit.sql`、`worker/pilot.ts`、`web/pilot.tsx`）**：
+     - `pilot_wash_cycles` 与 `pilot_phase_marks` 新增 `updated_by TEXT` 列记录标注人邮箱；
+     - 功率曲线图支持点击任意采样点自动回填阶段标注时间。
+   - **验证结果**：`web-v2` 全部 `35 / 35` 单元测试通过（含新增 `pilot-roles.test.mjs`），`tsc --noEmit`（前端 + Worker）与 `vite build` 均零错误通过。**当前尚未向 Cloudflare 生产环境执行远程 D1 迁移与部署。**
+
+---
+
+## 五、后续待推进事项（供协同决策）
+
+1. 确认后执行 Cloudflare 生产部署：先运行 `wrangler d1 migrations apply green-meter-lab-v2 --remote` 应用 `0004_pilot_audit.sql`，再执行 `pnpm build && wrangler deploy --config wrangler.jsonc`。
+2. 现场接回真实洗衣机后，可使用 `greenpower-gateway calibrate --watts <实测瓦数> --save --confirm` 完成标定，并按需在后台添加协作成员邮箱协同标注洗程样本。

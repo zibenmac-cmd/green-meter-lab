@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Activity, ArrowDownToLine, ArrowRight, Clock3, Cloud, LockKeyhole, Menu, Plug, WashingMachine, Zap } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
+import { Activity, ArrowDownToLine, ArrowRight, Clock3, Cloud, Copy, KeyRound, LockKeyhole, Menu, Plug, Users, WashingMachine, Zap } from 'lucide-react';
 import { dayKey, ZONE } from '../lib/energy-v2.mjs';
 import AdminSignIn, { authStatusPath, type AuthStatus } from './admin-sign-in';
 import PilotSidebar, { pilotSection, type PilotSection } from './pilot-nav';
@@ -11,11 +11,12 @@ type ChartData = { points: Point[]; truncated: boolean };
 type Energy = { kwh: number | null; covered_seconds: number; missing_seconds: number; reference: boolean; estimated: boolean };
 type Binding = { name: string; device_id: string };
 type Cycle = {
-  id: string; started_at: number; ended_at: number | null; source: string; outcome: string; program: string | null;
+  id: string; started_at: number; ended_at: number | null; source: string; outcome: string; program: string | null; updated_by?: string | null;
 };
-type Detail = Cycle & { energy: Energy; chart: ChartData; marks: {timestamp: number; phase: string}[] };
+type Detail = Cycle & { energy: Energy; chart: ChartData; marks: {timestamp: number; phase: string; updated_by?: string | null}[] };
+type Viewer = { role: 'public' | 'editor' | 'owner'; email: string | null };
 type Report = {
-  binding: Binding | null; date: string; now: number;
+  binding: Binding | null; date: string; now: number; viewer?: Viewer;
   live?: {timestamp: number; power: number; quality: string; session_id: string} | null;
   stats?: Energy; chart?: ChartData; cycle?: Detail | null; list?: Cycle[];
   collecting?: boolean; gateway_online?: boolean | null; state?: string; state_at?: number | null; relay?: string;
@@ -53,15 +54,26 @@ function demo(date: string): Report {
   };
 }
 
-function PowerChart({chart, start, end, marks=[]}: {chart?:ChartData;start:number;end:number;marks?:Detail['marks']}) {
+function PowerChart({chart, start, end, marks=[], onPickTime}: {
+  chart?:ChartData; start:number; end:number; marks?:Detail['marks']; onPickTime?:(timestamp:number)=>void;
+}) {
   if (!chart?.points.length) return <div className="pilot-empty"><Activity size={25}/><span>该时段暂无功率记录</span></div>;
   const points = chart.points;
   const max = Math.max(10, Math.ceil(Math.max(...points.map(p=>p.power))/50)*50);
   const left=55, right=733, top=28, bottom=198;
   const x=(t:number)=>left+Math.max(0,Math.min(1,(t-start)/Math.max(1,end-start)))*(right-left);
   const y=(p:number)=>bottom-p/max*(bottom-top);
+  function handleClick(e: MouseEvent<SVGSVGElement>) {
+    if (!onPickTime) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const svgX = (e.clientX - rect.left) / Math.max(1, rect.width) * 756;
+    const ratio = Math.max(0, Math.min(1, (svgX - left) / (right - left)));
+    const picked = Math.round((start + ratio * Math.max(1, end - start)) / 1000) * 1000;
+    onPickTime(picked);
+  }
   return <>
-    <svg className="pilot-chart" role="img" aria-label="有功功率曲线，缺失时段断开" viewBox="0 0 756 230">
+    <svg className="pilot-chart" role="img" aria-label="有功功率曲线，缺失时段断开" viewBox="0 0 756 230"
+      style={onPickTime ? { cursor: 'crosshair' } : undefined} onClick={handleClick}>
       {[0,0.25,0.5,0.75,1].map(scale=><g key={scale}>
         <line x1={left} x2={right} y1={y(scale*max)} y2={y(scale*max)} stroke="#dce6dd"/>
         <text x={left-10} y={y(scale*max)+4} textAnchor="end">{number(scale*max,0)}</text>
@@ -77,10 +89,10 @@ function PowerChart({chart, start, end, marks=[]}: {chart?:ChartData;start:numbe
           <title>{stamp(p.first)} · {number(p.power,1)} W{p.quality==='reference'?' · 参考':''}</title>
         </g>;
       })}
-      {marks.map(mark=><line key={mark.timestamp} x1={x(mark.timestamp)} x2={x(mark.timestamp)} y1={top} y2={bottom} stroke="#b27333" strokeDasharray="4 5"><title>{phases[mark.phase]} · {time(mark.timestamp)}</title></line>)}
+      {marks.map(mark=><line key={mark.timestamp} x1={x(mark.timestamp)} x2={x(mark.timestamp)} y1={top} y2={bottom} stroke="#b27333" strokeDasharray="4 5"><title>{phases[mark.phase]} · {time(mark.timestamp)}{mark.updated_by?` · ${mark.updated_by}`:''}</title></line>)}
       {[0,0.25,0.5,0.75,1].map((part,i)=><text key={part} x={x(start+part*(end-start))} y={224} textAnchor={i===0?'start':i===4?'end':'middle'}>{time(start+part*(end-start))}</text>)}
     </svg>
-    <p className="pilot-hint">绿线为有效功率，橙线为参考功率。缺失时段以断线呈现。{chart.truncated&&'此时段图表仅显示前 1,600 个点。'}</p>
+    <p className="pilot-hint">绿线为有效功率，橙线为参考功率。缺失时段以断线呈现。{onPickTime&&'点击曲线任意位置可自动填入阶段标注时间。'}{chart.truncated&&'此时段图表仅显示前 1,600 个点。'}</p>
   </>;
 }
 
@@ -106,12 +118,14 @@ function ManualCycle({save}: {save:(data:object)=>void}) {
   </form>;
 }
 
-function CycleLabels({cycle,save}: {cycle:Detail;save:(data:object)=>void}) {
+function CycleLabels({cycle, pickedTime, save}: {cycle:Detail; pickedTime:string; save:(data:object)=>void}) {
   const [program,setProgram]=useState(cycle.program ?? '');
+  const [phaseTime,setPhaseTime]=useState(pickedTime);
+  useEffect(()=>{if(pickedTime)setPhaseTime(pickedTime);},[pickedTime]);
   function phase(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const values=new FormData(e.currentTarget);
-    save({action:'phase',cycle_id:cycle.id,timestamp:fromInput(String(values.get('time'))),phase:values.get('phase')});
+    save({action:'phase',cycle_id:cycle.id,timestamp:fromInput(phaseTime),phase:values.get('phase')});
   }
   return <div className="pilot-labels">
     <form className="pilot-form" onSubmit={e=>{e.preventDefault();save({action:'program',cycle_id:cycle.id,program:program||null});}}>
@@ -119,14 +133,65 @@ function CycleLabels({cycle,save}: {cycle:Detail;save:(data:object)=>void}) {
       <button className="pilot-button">保存程序</button>
     </form>
     <form className="pilot-form" onSubmit={phase}>
-      <label>阶段开始（UTC+8）<input name="time" type="datetime-local" min={localInput(cycle.started_at)} max={cycle.ended_at?localInput(cycle.ended_at):undefined} step="1" required/></label>
+      <label>阶段开始（UTC+8，可点击上方曲线自动填入）<input name="time" type="datetime-local" value={phaseTime} onChange={e=>setPhaseTime(e.target.value)} min={localInput(cycle.started_at)} max={cycle.ended_at?localInput(cycle.ended_at):undefined} step="1" required/></label>
       <label>阶段<select name="phase">{Object.entries(phases).map(([key,label])=><option value={key} key={key}>{label}</option>)}</select></label>
       <button className="pilot-button">保存阶段</button>
     </form>
     {cycle.marks.length>0&&<ul className="pilot-marks">{cycle.marks.map(mark=><li key={mark.timestamp}>
-      <span>{time(mark.timestamp)} {phases[mark.phase]}</span><button className="pilot-button" onClick={()=>save({action:'phase',cycle_id:cycle.id,timestamp:mark.timestamp,phase:null})}>移除</button>
+      <span>{time(mark.timestamp)} {phases[mark.phase]}{mark.updated_by?`（${mark.updated_by}）`:''}</span><button className="pilot-button" onClick={()=>save({action:'phase',cycle_id:cycle.id,timestamp:mark.timestamp,phase:null})}>移除</button>
     </li>)}</ul>}
   </div>;
+}
+
+function MembersPanel({editors, save, busy}: {editors:string[]; save:(next:string[])=>void; busy:boolean}) {
+  const [email,setEmail]=useState('');
+  return <section className="pilot-panel">
+    <h2><Users size={19}/> 协作成员管理</h2>
+    <p className="pilot-hint">添加 Google 邮箱后，成员登录可查看诊断、补记洗程、点击曲线标注与导出数据，但不能修改设备绑定或采集密钥。</p>
+    <form className="pilot-form" onSubmit={e=>{
+      e.preventDefault();
+      const cleaned=email.trim().toLowerCase();
+      if(!cleaned)return;
+      save([...new Set([...editors,cleaned])]);
+      setEmail('');
+    }}>
+      <label>成员 Google 邮箱<input type="email" required value={email} onChange={e=>setEmail(e.target.value)} placeholder="teammate@gmail.com"/></label>
+      <button className="pilot-button pilot-primary" disabled={busy}>添加协作成员</button>
+    </form>
+    {editors.length>0?<ul className="pilot-marks">{editors.map(item=><li key={item}>
+      <span>{item}</span><button type="button" className="pilot-button" disabled={busy} onClick={()=>save(editors.filter(x=>x!==item))}>移除</button>
+    </li>)}</ul>:<p className="pilot-hint">暂未添加协作成员。</p>}
+  </section>;
+}
+
+function CollectorKeyPanel({defaultDevice, api, busy, notify, setError}: {
+  defaultDevice:string; api:Request; busy:boolean; notify:(msg:string)=>void; setError:(msg:string)=>void;
+}) {
+  const [device,setDevice]=useState(defaultDevice||'washer-01');
+  const [issued,setIssued]=useState<{device_id:string;key:string}|null>(null);
+  const [working,setWorking]=useState(false);
+  return <section className="pilot-panel">
+    <h2><KeyRound size={19}/> 树莓派采集密钥</h2>
+    <p className="pilot-hint">为单台插座生成仅限上传（upload_only）的采集密钥，填入树莓派网关即可同步。</p>
+    <form className="pilot-form" onSubmit={async e=>{
+      e.preventDefault();
+      if(working||busy)return;
+      setWorking(true);setError('');
+      try{
+        const res=await api('/collector/bind','POST',{device_id:device.trim()});
+        setIssued(res);notify(`已为 ${res.device_id} 生成新采集密钥`);
+      }catch(err){setError((err as Error).message);}
+      finally{setWorking(false);}
+    }}>
+      <label>插座设备编号<input required value={device} onChange={e=>setDevice(e.target.value)} pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}"/></label>
+      <button className="pilot-button pilot-primary" disabled={working||busy}>生成采集密钥</button>
+    </form>
+    {issued&&<div className="pilot-form" style={{marginTop:12}}>
+      <label>设备 {issued.device_id} 密钥（离开页面后隐藏）<input readOnly value={issued.key} onFocus={e=>e.currentTarget.select()}/></label>
+      <button type="button" className="pilot-button" onClick={async()=>{try{await navigator.clipboard.writeText(issued.key);notify('已复制采集密钥');}catch{notify('请手动选中复制');}}}><Copy size={15}/>复制密钥</button>
+      <button type="button" className="pilot-button" onClick={()=>setIssued(null)}>隐藏</button>
+    </div>}
+  </section>;
 }
 
 export default function Pilot({api}: {api:Request}) {
@@ -146,9 +211,13 @@ export default function Pilot({api}: {api:Request}) {
   const [message,setMessage]=useState('');
   const [error,setError]=useState('');
   const [cycleId,setCycleId]=useState('');
+  const [pickedTime,setPickedTime]=useState('');
+  const [editors,setEditors]=useState<string[]>([]);
   const [tick,setTick]=useState(0);
   const [busy,setBusy]=useState(false);
   const sample=mode==='demo';
+  const role=data?.viewer?.role ?? (auth ? 'owner' : 'public');
+  const isOwner=auth && role==='owner';
   const manage=section==='management'&&auth&&!sample;
   const needsLogin=!auth&&!sample&&(login||section==='management');
 
@@ -199,7 +268,7 @@ export default function Pilot({api}: {api:Request}) {
     return ()=>{alive=false;};
   },[api]);
   useEffect(()=>{
-    if(!auth||mode==='demo')return;
+    if(mode==='demo')return;
     let alive=true, inFlight=false, refreshChartAt=0;
     let lastCycleUpdate: string | null | undefined;
     const query=new URLSearchParams({date,...(cycleId?{cycle:cycleId}:{})});
@@ -228,6 +297,12 @@ export default function Pilot({api}: {api:Request}) {
     const interval=setInterval(load,10_000);
     return ()=>{alive=false;clearInterval(interval);};
   },[api,auth,mode,date,cycleId,tick]);
+  useEffect(()=>{
+    if(!manage||!isOwner)return;
+    let alive=true;
+    api('/pilot/members').then(res=>{if(alive&&Array.isArray(res.editors))setEditors(res.editors);}).catch(()=>{});
+    return ()=>{alive=false;};
+  },[api,manage,isOwner,tick]);
 
   async function action(fn:()=>Promise<void>) {
     if(busy)return;
@@ -236,7 +311,7 @@ export default function Pilot({api}: {api:Request}) {
     finally { setBusy(false); }
   }
 
-  const report=sample?demo(date):auth?data:null;
+  const report=sample?demo(date):data;
   const binding=report?.binding;
   const stats=report?.date===date?report?.stats:undefined;
   const cycle=report?.cycle;
@@ -309,15 +384,21 @@ export default function Pilot({api}: {api:Request}) {
         <h2><LockKeyhole size={17}/> 管理登录</h2>
         <AdminSignIn api={api} status={authStatus} layout="pilot" onSuccess={()=>{setAuth(true);setLogin(false);}}/>
       </section>}
-      <div className="pilot-page-title pilot-anchor" id={manage?'management':'overview'} tabIndex={-1}><div><h1>{manage?'监测管理':'洗衣机监测'}</h1><p>{binding?`${binding.name} · ${binding.device_id}`:'首台洗衣机用电试点'}</p></div></div>
+      <div className="pilot-page-title pilot-anchor" id={manage?'management':'overview'} tabIndex={-1}><div><h1>{manage?'监测管理':'洗衣机监测'}</h1><p>{binding?`${binding.name} · ${binding.device_id}`:'首台洗衣机用电试点'}{auth&&data?.viewer?.email?` · ${isOwner?'主管理员':'协作成员'}（${data.viewer.email}）`:!sample?' · 公开只读监测':''}</p></div></div>
       {manage ? <>
-        <section className="pilot-panel">
-          <h2>洗衣机绑定</h2>
-          <p className="pilot-hint">使用树莓派配置里的插座设备编号。</p>
-          <BindingForm key={binding?.device_id ?? 'new'} binding={binding??null} save={value=>void action(async()=>{
-            await api('/pilot/binding','PUT',value);setCycleId('');setTick(x=>x+1);setMessage('洗衣机已绑定');
+        {isOwner&&<>
+          <section className="pilot-panel">
+            <h2>洗衣机绑定</h2>
+            <p className="pilot-hint">使用树莓派配置里的插座设备编号（仅主管理员可修改）。</p>
+            <BindingForm key={binding?.device_id ?? 'new'} binding={binding??null} save={value=>void action(async()=>{
+              await api('/pilot/binding','PUT',value);setCycleId('');setTick(x=>x+1);setMessage('洗衣机已绑定');
+            })}/>
+          </section>
+          <CollectorKeyPanel defaultDevice={binding?.device_id??'washer-01'} api={api} busy={busy} notify={setMessage} setError={setError}/>
+          <MembersPanel editors={editors} busy={busy} save={next=>void action(async()=>{
+            const res=await api('/pilot/members','PUT',{editors:next});setEditors(res.editors);setMessage('协作成员名单已更新');
           })}/>
-        </section>
+        </>}
         <section className="pilot-panel">
           <h2><Cloud size={19}/> 上传诊断</h2>
           <dl className="pilot-metrics">
@@ -329,7 +410,7 @@ export default function Pilot({api}: {api:Request}) {
           </dl>
           <p className="pilot-hint">{connected}。{diagnostic?.mode==='pi-hotspot'?'方案 1 · 树莓派开热点':diagnostic?.mode==='socket-wifi'?'方案 2 · 树莓派连接插座热点':'联网方案未上报'}。</p>
         </section>
-        {binding&&<section className="pilot-panel"><h2>补记洗程</h2><p className="pilot-hint">按现场记录填写开始和结束时间。保存后可为洗程标注程序和阶段。</p><ManualCycle save={saveCycle}/></section>}
+        {binding&&<section className="pilot-panel"><h2>补记洗程</h2><p className="pilot-hint">按现场记录填写开始和结束时间。保存后可在下方洗程曲线上直接点击时间点标注阶段。</p><ManualCycle save={saveCycle}/></section>}
       </> : <>
         <section className="pilot-hero" aria-label="运行与用电概览">
           <div className="pilot-hero-state"><span className="pilot-overline"><WashingMachine size={17}/> 当前运行状态</span>
@@ -343,7 +424,6 @@ export default function Pilot({api}: {api:Request}) {
           </div>
           <div className="pilot-hero-live"><span>树莓派 <b>{cloud}</b></span><span>插座供电 <b>{relay}</b></span><span>有功功率 <b>{report?.collecting?number(report.live?.power,1)+' W':'—'}{report?.collecting&&report.live?.quality==='reference'?'（参考）':''}</b></span></div>
         </section>
-        {!auth&&!sample&&!loading&&!needsLogin&&<div className="pilot-panel pilot-access"><div><h2>查看真实记录</h2><p className="pilot-hint">登录后查看洗衣机数据，或先打开演示。</p></div><button className="pilot-button pilot-primary" onClick={()=>setLogin(true)}>登录查看 <ArrowRight size={16}/></button></div>}
         {auth&&!sample&&report&&!binding&&<div className="pilot-panel pilot-access"><div><h2>还未绑定洗衣机</h2><p className="pilot-hint">绑定插座设备编号后即可查看该设备的用电记录。</p></div><button className="pilot-button pilot-primary" onClick={()=>navigate('management')}>去绑定 <ArrowRight size={16}/></button></div>}
         <section className="pilot-panel pilot-anchor" id="usage" tabIndex={-1}>
           <div className="pilot-panel-head">
@@ -354,7 +434,7 @@ export default function Pilot({api}: {api:Request}) {
             <p className="pilot-hint">{date===today?'今日':'当日'}记录用电 <strong>{number(stats.kwh,3)} kWh</strong></p>
             <div className="pilot-actions">
             {stats&&<span className="pilot-badge">{stats.missing_seconds>0?`缺失 ${runtime(stats.missing_seconds)}`:'记录完整'}</span>}
-            {auth&&!sample&&binding&&<button className="pilot-button" onClick={()=>setTick(x=>x+1)}>更新曲线</button>}
+            {!sample&&binding&&<button className="pilot-button" onClick={()=>setTick(x=>x+1)}>更新曲线</button>}
             </div></div>}
           <PowerChart chart={sameDay?report?.chart:undefined} start={chartStart} end={chartStart+86_400_000}/>
           {stats&&<p className="pilot-hint">有效记录覆盖 {runtime(stats.covered_seconds)} · 最近采集 {stamp(collected)}</p>}
@@ -362,7 +442,7 @@ export default function Pilot({api}: {api:Request}) {
       </>}
       {(binding||!manage)&&<section className="pilot-panel pilot-anchor" id="cycles" tabIndex={-1}>
         <div className="pilot-panel-head"><h2><Clock3 size={19}/> 洗程记录</h2>{!!report?.list?.length&&<select aria-label="选择洗程"
-          value={cycleId||cycle?.id||''} onChange={e=>setCycleId(e.target.value)}>
+          value={cycleId||cycle?.id||''} onChange={e=>{setCycleId(e.target.value);setPickedTime('');}}>
           {report.list.map(c=><option key={c.id} value={c.id}>{stamp(c.started_at)} · {outcome[c.outcome]}</option>)}
           {cycle&&!report.list.some(c=>c.id===cycle.id)&&<option value={cycle.id}>{stamp(cycle.started_at)}</option>}
         </select>}</div>
@@ -372,18 +452,19 @@ export default function Pilot({api}: {api:Request}) {
             <div><dt>结束</dt><dd>{cycle.ended_at?stamp(cycle.ended_at):'未知'}</dd></div>
             <div><dt>洗程状态</dt><dd>{outcome[cycle.outcome]}<small>{cycle.source==='manual'?'人工记录':'规则推断'}</small></dd></div>
             <div><dt>记录用电</dt><dd>{number(cycle.energy.kwh,3)} kWh<small>{cycle.energy.kwh!=null?precision(cycle.energy):'暂无可统计区间'}</small></dd></div>
-            <div><dt>所选程序</dt><dd>{cycle.program?programs[cycle.program]:'未知'}{cycle.program&&<small>人工标注</small>}</dd></div>
+            <div><dt>所选程序</dt><dd>{cycle.program?programs[cycle.program]:'未知'}{cycle.program&&<small>人工标注{cycle.updated_by?` · ${cycle.updated_by}`:''}</small>}</dd></div>
           </dl>
-          <PowerChart chart={cycle.chart} start={cycle.started_at} end={Math.min(cycle.ended_at??report!.now,cycle.started_at+86_400_000)} marks={cycle.marks}/>
+          <PowerChart chart={cycle.chart} start={cycle.started_at} end={Math.min(cycle.ended_at??report!.now,cycle.started_at+86_400_000)} marks={cycle.marks}
+            onPickTime={manage?(ts=>{setPickedTime(localInput(ts));setMessage(`已选中曲线时间 ${stamp(ts)}，可直接保存阶段标注`);}):undefined}/>
           <p className="pilot-hint">缺失 {runtime(cycle.energy.missing_seconds)} · 阶段 {cycle.marks.length?cycle.marks.map(m=>`${time(m.timestamp)} ${phases[m.phase]}`).join(' / ')+'（人工标注）':'未知'}</p>
-          {manage&&<CycleLabels key={cycle.id+':'+cycle.program} cycle={cycle} save={saveCycle}/>}
+          {manage&&<CycleLabels key={cycle.id+':'+cycle.program} cycle={cycle} pickedTime={pickedTime} save={saveCycle}/>}
         </>:<p className="pilot-hint">暂无完整洗程。可在管理区按实际开始和结束时间补记。</p>}
       </section>}
       {manage&&<section className="pilot-panel pilot-admin-links">
-        <h2>接入与样本</h2>
-        <a className="pilot-button" href="/?admin=1#data"><Plug size={16}/>树莓派接入与 CSV</a>
+        <h2>更多入口</h2>
+        {isOwner&&<a className="pilot-button" href="/?admin=1#data"><Plug size={16}/>树莓派接入与 CSV</a>}
         <a className="pilot-button" href="/?admin=1#learning"><ArrowDownToLine size={16}/>波形样本与标注</a>
-        <button className="pilot-button" onClick={()=>void action(async()=>{await api('/auth/logout','POST');setAuth(false);setData(null);navigate('overview');})}>退出登录</button>
+        <button className="pilot-button" onClick={()=>void action(async()=>{await api('/auth/logout','POST');setAuth(false);setEditors([]);setTick(x=>x+1);navigate('overview');})}>退出登录</button>
       </section>}
     </main>
     </div>

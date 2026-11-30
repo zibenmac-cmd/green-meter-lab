@@ -15,9 +15,10 @@ const endings = {
 } as const;
 
 export type PilotBinding = { device_id: string; name: string; bound_at: number };
+export type PilotViewer = { role: 'public' | 'editor' | 'owner'; email: string | null };
 type Cycle = {
   id: string; started_at: number; ended_at: number | null; event_at: number;
-  outcome: string; source: string; program: string | null;
+  outcome: string; source: string; program: string | null; updated_by?: string | null;
 };
 type Status = {
   connection: string; state: string; state_at: number | null;
@@ -152,12 +153,12 @@ async function series(db: D1Database, device: string, start: number, end: number
   return { points: result.results.slice(0,1600), truncated: result.results.length > 1600 };
 }
 
-export async function readPilot(db: D1Database, query: URLSearchParams) {
+export async function readPilot(db: D1Database, query: URLSearchParams, viewer: PilotViewer = { role: 'public', email: null }) {
   const now = Date.now();
   const date = query.get('date') || dayKey(now);
   const {start,end} = dateRange(date,date);
   const binding = await readBinding(db);
-  if (!binding) return { binding, date, now };
+  if (!binding) return { binding, date, now, viewer };
   const device = binding.device_id;
   const since = query.get('cycle');
   const [reported, latest, latestCycle] = await Promise.all([
@@ -173,8 +174,9 @@ export async function readPilot(db: D1Database, query: URLSearchParams) {
   const gateway_online = diagnostic ? now-diagnostic.reported_at<MAX_GAP && now-diagnostic.received_at<MAX_GAP : null;
   const collecting = Boolean(live && now-live.timestamp<MAX_GAP && now-(latest?.received_at ?? 0)<MAX_GAP &&
     (!diagnostic || (gateway_online && diagnostic.connection==='receiving' && diagnostic.collected_at && now-diagnostic.collected_at<MAX_GAP)));
+  const isManager = viewer.role !== 'public';
   const summary = {
-    binding,date,now,
+    binding,date,now,viewer,
     last_cycle_update: latestCycle ? latestCycle.id+':'+latestCycle.event_at : null,
     live: live ? {timestamp:live.timestamp, power:live.power, quality:live.quality, session_id:live.session_id} : null,
     gateway_online, collecting,
@@ -182,7 +184,7 @@ export async function readPilot(db: D1Database, query: URLSearchParams) {
     state_source: collecting && diagnostic?.state && diagnostic.state!=='unknown' ? 'gateway_rule' : 'unknown',
     state_at: collecting ? diagnostic?.state_at ?? null : null,
     relay: gateway_online ? diagnostic?.relay ?? 'unknown' : 'unknown',
-    diagnostic, last_cloud_reading_at:latest?.received_at ?? null,
+    ...(isManager ? { diagnostic, last_cloud_reading_at: latest?.received_at ?? null } : {}),
   };
   if(query.get('live')==='1') return summary;
   const [stats, chart, recent, requested] = await Promise.all([
@@ -198,13 +200,13 @@ export async function readPilot(db: D1Database, query: URLSearchParams) {
     ...cycle,
     energy: await energy(db,device,cycle.started_at,cycleEnd),
     chart: await series(db,device,cycle.started_at,cycleEnd,60_000),
-    marks: (await db.prepare('SELECT timestamp,phase FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? ORDER BY timestamp LIMIT 100')
+    marks: (await db.prepare('SELECT timestamp,phase,updated_by FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? ORDER BY timestamp LIMIT 100')
       .bind(device,cycle.id).all()).results,
   } : null;
   return {...summary, stats, chart, list:recent.results, cycle:detail};
 }
 
-export async function editCycle(db: D1Database, data: any) {
+export async function editCycle(db: D1Database, data: any, actorEmail: string | null = null) {
   const binding = await readBinding(db);
   if (!binding) throw Error('请先绑定洗衣机');
   const device = binding.device_id;
@@ -215,8 +217,8 @@ export async function editCycle(db: D1Database, data: any) {
     const end = validateTime(data.ended_at,now);
     if (end <= start || end-start > DAY) throw Error('洗程结束时间应晚于开始，时长最多 24 小时');
     const id = crypto.randomUUID();
-    await db.prepare("INSERT INTO pilot_wash_cycles(device_id,id,started_at,ended_at,outcome,event_at,source) VALUES(?,?,?,?,'complete',?,'manual')")
-      .bind(device,id,start,end,now).run();
+    await db.prepare("INSERT INTO pilot_wash_cycles(device_id,id,started_at,ended_at,outcome,event_at,source,updated_by) VALUES(?,?,?,?,'complete',?,'manual',?)")
+      .bind(device,id,start,end,now,actorEmail).run();
     return { id };
   }
   const id = identifier(data.cycle_id);
@@ -224,18 +226,18 @@ export async function editCycle(db: D1Database, data: any) {
   if (!cycle) throw Error('未找到该洗程');
   if (data.action === 'program') {
     if (data.program !== null && !programs.includes(data.program)) throw Error('程序标签无效');
-    await db.prepare('UPDATE pilot_wash_cycles SET program=? WHERE device_id=? AND id=?').bind(data.program,device,id).run();
+    await db.prepare('UPDATE pilot_wash_cycles SET program=?,updated_by=? WHERE device_id=? AND id=?').bind(data.program,actorEmail,device,id).run();
   } else if (data.action === 'phase') {
     const time = validateTime(data.timestamp, Math.min(cycle.ended_at ?? now,cycle.started_at+DAY));
     if (time < cycle.started_at || (data.phase !== null && !phases.includes(data.phase))) throw Error('阶段标签或时间无效');
     if (data.phase === null) {
       await db.prepare('DELETE FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? AND timestamp=?').bind(device,id,time).run();
     } else {
-      await db.prepare(`INSERT INTO pilot_phase_marks(device_id,cycle_id,timestamp,phase)
-        SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM pilot_phase_marks WHERE device_id=? AND cycle_id=?)<100
+      await db.prepare(`INSERT INTO pilot_phase_marks(device_id,cycle_id,timestamp,phase,updated_by)
+        SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM pilot_phase_marks WHERE device_id=? AND cycle_id=?)<100
             OR EXISTS(SELECT 1 FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? AND timestamp=?)
-        ON CONFLICT(device_id,cycle_id,timestamp) DO UPDATE SET phase=excluded.phase`)
-        .bind(device,id,time,data.phase,device,id,device,id,time).run();
+        ON CONFLICT(device_id,cycle_id,timestamp) DO UPDATE SET phase=excluded.phase,updated_by=excluded.updated_by`)
+        .bind(device,id,time,data.phase,actorEmail,device,id,device,id,time).run();
     }
   } else throw Error('未知洗程操作');
   return {id};

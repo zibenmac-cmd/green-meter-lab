@@ -16,9 +16,16 @@ async function call(path, method='GET', body, status=200, token) {
   return data;
 }
 
-await call('/pilot','GET',undefined,401);
+const publicPilot = await call('/pilot','GET',undefined,200);
+assert.equal(publicPilot.viewer?.role,'public');
+assert.equal(publicPilot.diagnostic,undefined);
+await call('/pilot/binding','PUT',{device_id:device,name:'未登录尝试'},401);
+await call('/pilot/cycle','POST',{action:'create',device_id:device,started_at:Date.now()-60000},401);
+await call('/pilot/members','GET',undefined,401);
 await call('/auth/login','POST',{key:'local-washer-test-only'});
 assert.equal((await call('/pilot')).binding,null);
+assert.equal((await call('/pilot')).viewer?.role,'owner');
+assert.deepEqual((await call('/pilot/members')).editors,[]);
 const {key} = await call('/collector/bind','POST',{device_id:device});
 await call('/pilot/binding','PUT',{device_id:device,name:'洗衣机 本地验证'});
 
