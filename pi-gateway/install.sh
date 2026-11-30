@@ -36,7 +36,8 @@ install -m 0755 "$package_root/tools/configure.py" /opt/greenpower-gateway/confi
 install -m 0644 "$package_root/deploy/greenpower-vpn-display.service" /etc/systemd/system/greenpower-vpn-display.service
 install -m 0644 "$package_root/deploy/greenpower-vpn-display.timer" /etc/systemd/system/greenpower-vpn-display.timer
 systemctl daemon-reload
-systemctl enable --now greenpower-vpn-display.timer
+systemctl disable --now greenpower-vpn-display.timer 2>/dev/null || true
+systemctl disable --now greenpower-vpn-display.service 2>/dev/null || true
 echo '已安装，尚未启动。请配置网络和设备，再执行：'
 echo 'sudo python3 /opt/greenpower-gateway/configure.py'
 echo 'sudo greenpower-gateway panel'
