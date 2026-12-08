@@ -5,7 +5,7 @@ import{checkOfflineAlerts,publicAlertConfig,readAlertConfig,saveAlertConfig,test
 import {publicAddressRedirect} from '../lib/public-address.mjs';
 import{campusRoute}from'./campus';
 import{scopeSQL}from'../lib/campus-v21.mjs';
-import{CONFIG,dateRange,validateConfig,validateRows,toCSV}from'../lib/energy-v2.mjs';
+import{CONFIG,dateRange,dayKey,validateConfig,validateRows,toCSV}from'../lib/energy-v2.mjs';
 import{FEATURE_VERSION,realSocketProfile,validateCapture,train,predict,stateName,labelKey,features}from'../lib/learning-v2.mjs';
 interface Env extends AuthEnv {ASSETS:Fetcher;APP_NAME:string}
 type Row=ReturnType<typeof validateRows>[number];
@@ -33,7 +33,7 @@ async function ingest(req:Request,env:Env){const input=await body(req),raw=input
  const jobs=(await env.DB.prepare("SELECT * FROM capture_jobs_v2 WHERE status='capturing' AND profile=? AND ends_at>=?").bind(profile,now()-30000).all()).results as any[];for(const job of jobs){const windows=signal.filter((w:any)=>Date.parse(w.time)>job.started_at&&Date.parse(w.time)<=job.ends_at);if(windows.length)await env.DB.batch(windows.map((w:any)=>env.DB.prepare('INSERT INTO capture_windows_v2(job_id,timestamp,payload)VALUES(?,?,?)ON CONFLICT(job_id,timestamp)DO NOTHING').bind(job.id,Date.parse(w.time),JSON.stringify(w))))}return json(result)}
 async function learning(env:Env){const devices=await live(env),captures=await captureList(env),profile=devices[0]?.profile||captures.find(c=>!c.excluded)?.profile||'',jobs=(await env.DB.prepare("SELECT * FROM capture_jobs_v2 WHERE status='capturing' ORDER BY started_at DESC").all()).results as any[];for(const job of jobs){if(now()<job.ends_at+12000)continue;const windows=(await env.DB.prepare('SELECT payload FROM capture_windows_v2 WHERE job_id=? ORDER BY timestamp').bind(job.id).all<{payload:string}>()).results.map(x=>JSON.parse(x.payload));try{const appliance=await env.DB.prepare('SELECT * FROM appliances_v2 WHERE id=?').bind(job.appliance_id).first<any>();const capture={id:job.id,label:{applianceID:appliance.id,applianceName:appliance.name,state:job.state},profile:job.profile,source:'device_user_label',featureVersion:FEATURE_VERSION,startedAt:new Date(job.started_at).toISOString(),endedAt:new Date(job.ends_at).toISOString(),windows};validateCapture(capture);await env.DB.batch([env.DB.prepare('INSERT INTO captures_v2(id,profile,payload,created_at)VALUES(?,?,?,?)ON CONFLICT(id)DO NOTHING').bind(capture.id,job.profile,JSON.stringify(capture),now()),env.DB.prepare("UPDATE capture_jobs_v2 SET status='saved' WHERE id=?").bind(job.id)]);captures.unshift(capture);}catch{await env.DB.prepare("UPDATE capture_jobs_v2 SET status='incomplete' WHERE id=?").bind(job.id).run()}}
  const current=(await env.DB.prepare('SELECT * FROM capture_jobs_v2 ORDER BY started_at DESC LIMIT 1').first())as any;const model=profile?await currentModel(env,profile):null;return json({appliances:await catalog(env),captures,model,job:current,live:devices[0]||null,profile})}
-export default{async fetch(req:Request,env:Env):Promise<Response>{const u=new URL(req.url),path=u.pathname;const redirect=publicAddressRedirect(req);if(redirect)return redirect;if(!path.startsWith('/api/'))return env.ASSETS.fetch(req);try{
+export default{async fetch(req:Request,env:Env,ctx?:ExecutionContext):Promise<Response>{const u=new URL(req.url),path=u.pathname;const redirect=publicAddressRedirect(req);if(redirect)return redirect;if(!path.startsWith('/api/'))return env.ASSETS.fetch(req);try{
  if(path==='/api/health')return json({ok:true,version:'2.4.0',storage:'Cloudflare D1',privateData:true});
  if(req.method!=='GET'&&!['/api/ingest','/api/pilot/sync'].includes(path)&&req.headers.get('origin')!==u.origin)return json({error:'请求来源无效'},403);
  if(path.startsWith('/api/auth/')){
@@ -50,7 +50,28 @@ export default{async fetch(req:Request,env:Env):Promise<Response>{const u=new UR
  }
  if(path==='/api/pilot'&&req.method==='GET'){
    const viewer=await sessionInfo(req,env);
-   return json(await readPilot(env.DB,u.searchParams,{role:viewer.role??'public',email:viewer.email}));
+   const role=viewer.role??'public';
+   if(role==='public'){
+     const edgeCache=typeof caches!=='undefined'?(caches as unknown as {default?:Cache}).default:undefined;
+     const cacheKey=new Request(u.origin+u.pathname+(u.search||''),{method:'GET'});
+     if(edgeCache){
+       const hit=await edgeCache.match(cacheKey);
+       if(hit)return hit;
+     }
+     const data=await readPilot(env.DB,u.searchParams,{role:'public',email:null});
+     const isLive=u.searchParams.get('live')==='1';
+     const reqDate=u.searchParams.get('date');
+     const isPast=Boolean(reqDate&&reqDate<dayKey(now()));
+     const sMaxAge=isLive?10:isPast?600:30;
+     const maxAge=isLive?5:isPast?300:15;
+     const res=json(data,200,{'Cache-Control':`public, max-age=${maxAge}, s-maxage=${sMaxAge}`});
+     if(edgeCache){
+       const put=edgeCache.put(cacheKey,res.clone());
+       if(ctx?.waitUntil)ctx.waitUntil(put);else await put;
+     }
+     return res;
+   }
+   return json(await readPilot(env.DB,u.searchParams,{role,email:viewer.email}));
  }
  const session=await sessionInfo(req,env);
  if(!session.authenticated)return json({error:'请先登录以访问真实数据'},401);

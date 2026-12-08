@@ -185,55 +185,95 @@ export async function syncPilot(db: D1Database, device: string, data: any) {
   return { accepted: events.length };
 }
 
-const orderedReadings = `
-  SELECT timestamp,power,quality,energy,session_id,
-    LAG(timestamp) OVER meter AS prev,
-    LAG(power) OVER meter AS prev_power,
-    LAG(quality) OVER meter AS prev_quality,
-    LAG(energy) OVER meter AS prev_energy,
-    LAG(session_id) OVER meter AS prev_session
-  FROM readings_v2 WHERE device_id=?1 AND timestamp>=?2 AND timestamp<=?3
-  WINDOW meter AS (ORDER BY timestamp)
-`;
-const continuous = `prev IS NOT NULL AND timestamp>prev AND timestamp-prev<=${MAX_GAP}
-  AND quality=prev_quality AND session_id=prev_session
-  AND (energy IS NULL OR prev_energy IS NULL OR energy>=prev_energy)`;
+type ReadingRow = {
+  timestamp: number;
+  power: number;
+  quality: string;
+  energy: number | null;
+  session_id: string;
+};
 
-async function energy(db: D1Database, device: string, start: number, end: number) {
+function isContinuous(prev: ReadingRow | null, curr: ReadingRow): boolean {
+  return Boolean(
+    prev &&
+    curr.timestamp > prev.timestamp &&
+    curr.timestamp - prev.timestamp <= MAX_GAP &&
+    curr.quality === prev.quality &&
+    curr.session_id === prev.session_id &&
+    (curr.energy === null || prev.energy === null || curr.energy >= prev.energy),
+  );
+}
+
+async function fetchReadings(db: D1Database, device: string, from: number, to: number): Promise<ReadingRow[]> {
+  if (to < from) return [];
+  const res = await db.prepare(
+    'SELECT timestamp,power,quality,energy,session_id FROM readings_v2 WHERE device_id=? AND timestamp>=? AND timestamp<=? ORDER BY timestamp',
+  ).bind(device, from, to).all<ReadingRow>();
+  return res.results;
+}
+
+function computeEnergy(rows: ReadingRow[], start: number, end: number) {
   if (end <= start) return { kwh: null, covered_seconds: 0, missing_seconds: 0, estimated: false, reference: false };
-  const row = await db.prepare(`
-    WITH ordered AS (${orderedReadings}), spans AS (
-      SELECT MIN(timestamp,?5)-MAX(prev,?4) AS duration, quality,
-        CASE WHEN energy IS NOT NULL AND prev_energy IS NOT NULL
-          THEN (energy-prev_energy)/(timestamp-prev) ELSE (power+prev_power)/7200000000.0 END AS rate,
-        CASE WHEN quality='reference' OR energy IS NULL OR prev_energy IS NULL THEN 1 ELSE 0 END AS estimate
-      FROM ordered WHERE ${continuous} AND timestamp>?4 AND prev<?5
-    )
-    SELECT SUM(duration*rate) AS kwh,COALESCE(SUM(duration),0) AS covered,
-      COALESCE(MAX(estimate),0) AS estimated,COALESCE(MAX(quality='reference'),0) AS reference FROM spans
-  `).bind(device, start-MAX_GAP, end+MAX_GAP, start, end).first<{
-    kwh: number | null; covered: number; estimated: number; reference: number;
-  }>();
-  const covered = row?.covered ?? 0;
+  let kwh = 0;
+  let covered = 0;
+  let estimated = false;
+  let reference = false;
+  let prev: ReadingRow | null = null;
+  for (const curr of rows) {
+    if (isContinuous(prev, curr) && curr.timestamp > start && prev!.timestamp < end) {
+      const duration = Math.min(curr.timestamp, end) - Math.max(prev!.timestamp, start);
+      if (duration > 0) {
+        const hasEnergy = curr.energy !== null && prev!.energy !== null;
+        const rate = hasEnergy
+          ? (curr.energy! - prev!.energy!) / (curr.timestamp - prev!.timestamp)
+          : (curr.power + prev!.power) / 7_200_000_000;
+        kwh += duration * rate;
+        covered += duration;
+        if (curr.quality === 'reference' || !hasEnergy) estimated = true;
+        if (curr.quality === 'reference') reference = true;
+      }
+    }
+    prev = curr;
+  }
   return {
-    kwh: row?.kwh ?? null, covered_seconds: covered/1000,
-    missing_seconds: Math.max(0, end-start-covered)/1000,
-    estimated: Boolean(row?.estimated), reference: Boolean(row?.reference),
+    kwh: covered > 0 ? kwh : null,
+    covered_seconds: covered / 1000,
+    missing_seconds: Math.max(0, end - start - covered) / 1000,
+    estimated,
+    reference,
   };
 }
 
-async function series(db: D1Database, device: string, start: number, end: number, step: number) {
-  const result = await db.prepare(`
-    WITH ordered AS (${orderedReadings}), grouped AS (
-      SELECT timestamp,power,quality,
-        SUM(CASE WHEN ${continuous} THEN 0 ELSE 1 END) OVER (ORDER BY timestamp) AS segment
-      FROM ordered
-    )
-    SELECT CAST((timestamp-?2)/?4 AS INTEGER) AS bucket,segment,quality,
-      MIN(timestamp) AS first,MAX(timestamp) AS last,ROUND(AVG(power),2) AS power
-    FROM grouped GROUP BY bucket,segment,quality ORDER BY first LIMIT 1601
-  `).bind(device, start, end, step).all<{first:number;last:number;power:number;quality:string;segment:number}>();
-  return { points: result.results.slice(0,1600), truncated: result.results.length > 1600 };
+function computeSeries(rows: ReadingRow[], start: number, end: number, step: number) {
+  type Bucket = { first: number; last: number; sum: number; count: number; quality: string; segment: number };
+  const buckets = new Map<string, Bucket>();
+  let segment = 0;
+  let prev: ReadingRow | null = null;
+  for (const curr of rows) {
+    if (curr.timestamp < start || curr.timestamp > end) continue;
+    if (!isContinuous(prev, curr)) segment += 1;
+    prev = curr;
+    const bucket = Math.trunc((curr.timestamp - start) / step);
+    const key = `${bucket}:${segment}:${curr.quality}`;
+    const existing = buckets.get(key);
+    if (existing) {
+      if (curr.timestamp < existing.first) existing.first = curr.timestamp;
+      if (curr.timestamp > existing.last) existing.last = curr.timestamp;
+      existing.sum += curr.power;
+      existing.count += 1;
+    } else {
+      buckets.set(key, { first: curr.timestamp, last: curr.timestamp, sum: curr.power, count: 1, quality: curr.quality, segment });
+    }
+  }
+  const ordered = [...buckets.values()].sort((a, b) => a.first - b.first);
+  const points = ordered.slice(0, 1600).map(b => ({
+    first: b.first,
+    last: b.last,
+    power: Math.round((b.sum / b.count) * 100) / 100,
+    quality: b.quality,
+    segment: b.segment,
+  }));
+  return { points, truncated: ordered.length > 1600 };
 }
 
 export async function readPilot(db: D1Database, query: URLSearchParams, viewer: PilotViewer = { role: 'public', email: null }) {
@@ -290,23 +330,37 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
     ...(isManager ? { diagnostic, last_cloud_reading_at: row?.live_received ?? null } : {}),
   };
   if(query.get('live')==='1') return summary;
-  const [stats, chart, recent, requested] = await Promise.all([
-    energy(db, device, start, Math.min(end,now)),
-    series(db, device, start, Math.min(end-1,now), 300_000),
+  const dayEnd = Math.min(end, now);
+  const dayFrom = start - MAX_GAP;
+  const dayTo = dayEnd + MAX_GAP;
+  const [dayRows, recent, requested] = await Promise.all([
+    dayEnd > start ? fetchReadings(db, device, dayFrom, dayTo) : Promise.resolve([]),
     db.prepare('SELECT * FROM pilot_wash_cycles WHERE device_id=? ORDER BY started_at DESC LIMIT 24')
       .bind(device).all<Cycle>(),
     since ? db.prepare('SELECT * FROM pilot_wash_cycles WHERE device_id=? AND id=?').bind(device, identifier(since)).first<Cycle>() : null,
   ]);
+  const stats = computeEnergy(dayRows, start, dayEnd);
+  const chart = computeSeries(dayRows, start, Math.min(end - 1, now), 300_000);
   const cycle = requested ?? recent.results[0] ?? null;
   const cycleEnd = cycle ? Math.min(cycle.ended_at ?? now,cycle.started_at+DAY) : 0;
   const visibleCycle = ({updated_by, ...fields}: Cycle) => isManager ? {...fields, updated_by} : fields;
-  const detail = cycle ? {
-    ...visibleCycle(cycle),
-    energy: await energy(db,device,cycle.started_at,cycleEnd),
-    chart: await series(db,device,cycle.started_at,cycleEnd,60_000),
-    marks: (await db.prepare(`SELECT timestamp,phase${isManager?',updated_by':''} FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? ORDER BY timestamp LIMIT 100`)
-      .bind(device,cycle.id).all()).results,
-  } : null;
+  let detail = null;
+  if (cycle) {
+    const cFrom = cycle.started_at - MAX_GAP;
+    const cTo = cycleEnd + MAX_GAP;
+    const reuseDay = dayEnd > start && cFrom >= dayFrom && cTo <= dayTo;
+    const [cycleRows, marksRes] = await Promise.all([
+      reuseDay ? Promise.resolve(dayRows) : fetchReadings(db, device, cFrom, cTo),
+      db.prepare(`SELECT timestamp,phase${isManager?',updated_by':''} FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? ORDER BY timestamp LIMIT 100`)
+        .bind(device, cycle.id).all(),
+    ]);
+    detail = {
+      ...visibleCycle(cycle),
+      energy: computeEnergy(cycleRows, cycle.started_at, cycleEnd),
+      chart: computeSeries(cycleRows, cycle.started_at, cycleEnd, 60_000),
+      marks: marksRes.results,
+    };
+  }
   return {...summary, stats, chart, list:recent.results.map(visibleCycle), cycle:detail};
 }
 

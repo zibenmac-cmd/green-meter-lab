@@ -294,34 +294,45 @@ export default function Pilot({api}: {api:Request}) {
   },[api]);
   useEffect(()=>{
     if(mode==='demo')return;
-    let alive=true, inFlight=false, refreshChartAt=0;
+    let alive=true, inFlight=false, refreshChartAt=0, lastFetchedAt=0;
     let lastCycleUpdate: string | null | undefined;
+    const isToday=date===today;
     const query=new URLSearchParams({date,...(deviceId?{device:deviceId}:{}),...(cycleId?{cycle:cycleId}:{})});
-    async function load() {
+    async function load(force=false) {
       if(inFlight)return;
+      if(!force && typeof document!=='undefined' && document.hidden)return;
       inFlight=true;
       try {
-        let full=Date.now()>=refreshChartAt;
+        let full=refreshChartAt===0 || (isToday && Date.now()>=refreshChartAt);
         let response: Report=await api('/pilot?'+query+(full?'':'&live=1'));
-        if(!full && response.last_cycle_update!==lastCycleUpdate){
+        if(!full && isToday && response.last_cycle_update!==lastCycleUpdate){
           full=true;
           response=await api('/pilot?'+query);
         }
-        if(full)refreshChartAt=Date.now()+300_000;
+        if(full)refreshChartAt=isToday ? Date.now()+600_000 : Number.POSITIVE_INFINITY;
         lastCycleUpdate=response.last_cycle_update;
+        lastFetchedAt=Date.now();
         if(alive){
           setData(prior=>full||!prior||prior.binding?.device_id!==response.binding?.device_id ? response : {...prior,...response});
           setError('');
         }
       } catch(e) {
-        refreshChartAt=0;
+        if(refreshChartAt!==0)refreshChartAt=Date.now()+60_000;
         if(alive){setData(null);setError((e as Error).message);}
       } finally {inFlight=false;}
     }
-    void load();
-    const interval=setInterval(load,10_000);
-    return ()=>{alive=false;clearInterval(interval);};
-  },[api,auth,mode,date,deviceId,cycleId,tick]);
+    const onVisible=()=>{
+      if(typeof document!=='undefined' && !document.hidden && Date.now()-lastFetchedAt>=15_000)void load(true);
+    };
+    void load(true);
+    const interval=setInterval(()=>void load(false),20_000);
+    if(typeof document!=='undefined')document.addEventListener('visibilitychange',onVisible);
+    return ()=>{
+      alive=false;
+      clearInterval(interval);
+      if(typeof document!=='undefined')document.removeEventListener('visibilitychange',onVisible);
+    };
+  },[api,auth,mode,date,today,deviceId,cycleId,tick]);
   useEffect(()=>{
     if(!manage||!isOwner)return;
     let alive=true;
