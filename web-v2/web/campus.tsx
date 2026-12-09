@@ -5,10 +5,26 @@ import'./campus.css';
 const f=(n:any,d=2)=>Number.isFinite(n)?Number(n).toLocaleString('zh-CN',{maximumFractionDigits:d,minimumFractionDigits:d}):'—';
 const emptyRoster=()=>({floors:[],devices:[],placements:[],unregistered:[],activities:[],participation:[]});
 const storageRead=(key:string,fallback:any)=>{try{const x=JSON.parse(localStorage.getItem(key)||'null');return x||fallback}catch{return fallback}};
-export function useCampus({mode,auth,tick,scope,api,base,refreshRoot}:any){
+export function useCampus({mode,auth,tick,scope,api,base,refreshRoot,tab}:any){
  const[demo,setDemo]=useState<any>(()=>storageRead('gml-floor-demo-v21',demoCampus())),[demoConfig,setDemoConfig]=useState<any>(()=>({...defaultComparison(),occupancyConfirmed:true,equipmentConfirmed:true})),[real,setReal]=useState<any>(emptyRoster),[config,setConfig]=useState<any>(defaultComparison),[effects,setEffects]=useState<any>(null),[error,setError]=useState(''),[version,setVersion]=useState(0);
  useEffect(()=>{localStorage.setItem('gml-floor-demo-v21',JSON.stringify(demo))},[demo]);
- useEffect(()=>{setEffects(null);setError('');if(mode!=='real'||!auth){setReal(emptyRoster());return;}let alive=true;const load=async()=>{try{const[r,c,e]=await Promise.all([api('/campus'),api('/campus/comparison'),api('/campus/effects?'+new URLSearchParams({floor:scope.floor}))]);if(alive){setReal(r);setConfig(c);setEffects(e);setError('')}}catch(e){if(alive)setError((e as Error).message)}};void load();const t=setInterval(load,15000);return()=>{alive=false;clearInterval(t)}},[mode,auth,tick,version,scope.floor]);
+ useEffect(()=>{
+  setError('');
+  if(mode!=='real'||!auth){setReal(emptyRoster());return;}
+  let alive=true;
+  api('/campus').then((r:any)=>{if(alive){setReal(r);setError('');}}).catch((e:any)=>{if(alive)setError((e as Error).message);});
+  return()=>{alive=false;};
+ },[mode,auth,tick,version]);
+ useEffect(()=>{
+  setEffects(null);
+  if(mode!=='real'||!auth)return;
+  if(tab&&!['campus','effects','community'].includes(tab))return;
+  let alive=true;
+  Promise.all([api('/campus/comparison'),api('/campus/effects?'+new URLSearchParams({floor:scope.floor}))])
+   .then(([c,e]:any)=>{if(alive){setConfig(c);setEffects(e);setError('');}})
+   .catch((e:any)=>{if(alive)setError((e as Error).message);});
+  return()=>{alive=false;};
+ },[mode,auth,tick,version,scope.floor,tab]);
  const demoEffects=useMemo(()=>{const c=demoConfig,floors=demo.floors.filter((r:any)=>!scope.floor||r.id===scope.floor);const beforeDaily:any[]=[],afterDaily:any[]=[];const results=floors.map((r:any)=>{const hasMeter=demo.placements.some((p:any)=>p.floor_id===r.id&&demo.devices.some((d:any)=>d.id===p.device_id&&d.kind==='floor'));const daily=hasMeter?demoFloorDaily(r,demo.floors.findIndex((x:any)=>x.id===r.id),base.daily):[],before=daily.filter((d:any)=>d.date>=c.beforeFrom&&d.date<=c.beforeTo),after=daily.filter((d:any)=>d.date>=c.afterFrom&&d.date<=c.afterTo);beforeDaily.push(...before);afterDaily.push(...after);return{...r,...compareFloor(before,after,c)}}).sort((a:any,b:any)=>Number(b.qualified)-Number(a.qualified)||(b.savingRate??-Infinity)-(a.savingRate??-Infinity));let rank=0;return{config:c,floors:results.map((r:any)=>({...r,rank:r.qualified?++rank:null})),beforeDaily,afterDaily};},[demo,demoConfig,base,scope.floor]);
  async function mutate(path:string,method:string,b:any){if(mode==='real'){if(!auth)throw Error('请先管理登录');const result=await api('/campus'+path,method,b);setVersion(x=>x+1);refreshRoot();return result}
  if(path==='/comparison'){validateComparison(b);setDemoConfig(b);return}

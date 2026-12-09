@@ -143,10 +143,29 @@
 .pilot-binding-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #dce5d9;overflow-wrap:anywhere}
 .pilot-binding-list small{display:block}
 .pilot-edit-cancel{margin-top:8px}
-.pilot-alert-form .pilot-check{flex:0 0 auto;display:flex;align-items:center;min-height:39px}
-.pilot-alert-form input[type=checkbox]{width:17px;min-height:auto}
+.pilot-alert-form .pilot-check,.pilot-key-check{flex:0 0 auto;display:flex;align-items:center;gap:7px;min-height:39px}
+.pilot-alert-form input[type=checkbox],.pilot-key-check input[type=checkbox]{width:17px;min-height:auto}
 .pilot-alert-form input[type=number]{max-width:120px}
 .pilot-alert-form+.pilot-banner{margin-top:12px}
+.pilot-key-issued{margin-top:14px;padding:12px 14px;border:1px solid #cddcce;border-radius:10px;background:#f4f8f2}
+.pilot-key-issued .pilot-form{margin-top:0}
+.pilot-key-issued input{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.pilot-key-list-wrap{margin-top:18px;padding-top:14px;border-top:1px solid #dce5d9}
+.pilot-key-list-wrap h3{margin:0;font-size:15px;font-weight:700;color:#1b4436}
+.pilot-key-list{list-style:none;padding:0;margin:10px 0 0;display:grid;gap:10px}
+.pilot-key-item{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;border:1px solid #dce5d9;border-radius:10px;background:#fbfcf8}
+.pilot-key-item-legacy{background:#faf6ec;border-color:#e6d9bb}
+.pilot-key-meta{min-width:0;display:grid;gap:5px}
+.pilot-key-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pilot-key-name{color:#4e655b;font-size:13px}
+.pilot-key-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#eef3ec;color:#425f52;font-size:12px;font-weight:600}
+.pilot-key-badge-bound{background:#e4efe7;color:#1d5943}
+.pilot-key-badge-online{background:#dcf2e3;color:#17653e}
+.pilot-key-details{display:flex;flex-wrap:wrap;gap:6px 14px;color:#4e655b;font-size:12px;line-height:1.5}
+.pilot-key-details code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#1c4738;background:#eef3ec;padding:1px 5px;border-radius:4px}
+.pilot-button-danger{color:#8c3322;border-color:#e1c3bc}
+.pilot-button-danger:hover{background:#f9eae6}
+@media(max-width:700px){.pilot-key-item{flex-direction:column;align-items:flex-start}}
 .pilot-qr{width:min(420px,calc(100vw - 28px));max-height:calc(100dvh - 28px);border:1px solid #cfddd2;border-radius:14px;padding:18px;background:#fff;color:#17392e}
 .pilot-qr::backdrop{background:#132d25a0}
 .pilot-qr-sheet{display:grid;justify-items:center;text-align:center;gap:8px}

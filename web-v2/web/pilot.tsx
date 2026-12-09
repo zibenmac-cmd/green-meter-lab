@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
-import { Activity, ArrowDownToLine, ArrowRight, Clock3, Cloud, Copy, KeyRound, LockKeyhole, Menu, Plug, QrCode, Users, WashingMachine, Zap } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
+import { Activity, ArrowDownToLine, ArrowRight, Clock3, Cloud, Copy, KeyRound, LockKeyhole, Menu, Plug, QrCode, RotateCw, Trash2, Users, WashingMachine, Zap } from 'lucide-react';
 import { dayKey, ZONE } from '../lib/energy-v2.mjs';
 import AdminSignIn, { authStatusPath, type AuthStatus } from './admin-sign-in';
 import PilotSidebar, { pilotSection, type PilotSection } from './pilot-nav';
@@ -174,33 +174,187 @@ function MembersPanel({editors, save, busy}: {editors:string[]; save:(next:strin
   </section>;
 }
 
-function CollectorKeyPanel({defaultDevice, api, busy, notify, setError}: {
-  defaultDevice:string; api:Request; busy:boolean; notify:(msg:string)=>void; setError:(msg:string)=>void;
+type CollectorKeyItem = {
+  id: string;
+  device_id: string;
+  device_name: string | null;
+  pilot_bound: boolean;
+  created_at: number | null;
+  key_hint: string;
+  note: string | null;
+  scope: string;
+  last_upload_at: number | null;
+  gateway_online: boolean;
+};
+
+type IssuedCollectorKey = {
+  id: string;
+  device_id: string;
+  key: string;
+  key_hint: string;
+  note: string | null;
+  created_at: number;
+  revoked_previous?: number;
+};
+
+function downloadCollectorKeyTxt(issued: { device_id: string; key: string; note?: string | null; created_at?: number }) {
+  const content = [
+    `设备编号: ${issued.device_id}`,
+    `采集密钥: ${issued.key}`,
+    `备注: ${issued.note || '无'}`,
+    `签发时间: ${stamp(issued.created_at ?? Date.now())}`,
+    `站点地址: ${location.origin}`,
+  ].join('\r\n');
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${issued.device_id}-key.txt`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function CollectorKeyPanel({api, busy, notify, setError}: {
+  api:Request; busy:boolean; notify:(msg:string)=>void; setError:(msg:string)=>void;
 }) {
-  const [device,setDevice]=useState(defaultDevice||'washer-01');
-  const [issued,setIssued]=useState<{device_id:string;key:string}|null>(null);
+  const [device,setDevice]=useState('');
+  const [note,setNote]=useState('');
+  const [replaceExisting,setReplaceExisting]=useState(false);
+  const [issued,setIssued]=useState<IssuedCollectorKey|null>(null);
+  const [keys,setKeys]=useState<CollectorKeyItem[]>([]);
+  const [legacyConfigured,setLegacyConfigured]=useState(false);
+  const [keysLoading,setKeysLoading]=useState(true);
   const [working,setWorking]=useState(false);
+  const deviceInputRef=useRef<HTMLInputElement>(null);
+
+  const loadKeys=useCallback(async()=>{
+    try{
+      const res=await api('/collector/keys');
+      setKeys(Array.isArray(res?.keys)?res.keys:[]);
+      setLegacyConfigured(Boolean(res?.legacy_key_configured));
+    }catch(err){
+      setError((err as Error).message);
+    }finally{
+      setKeysLoading(false);
+    }
+  },[api,setError]);
+
+  useEffect(()=>{void loadKeys();},[loadKeys]);
+
+  async function handleRevoke(item: CollectorKeyItem) {
+    if(working||busy)return;
+    const risk=(item.gateway_online||item.pilot_bound)
+      ? `警告：设备「${item.device_id}」${item.gateway_online?'当前正在在线上传':'已绑定洗衣机看板'}，吊销该密钥（${item.key_hint}）将立即导致对应树莓派停止上传数据！确认吊销？`
+      : `确认吊销设备「${item.device_id}」的采集密钥（${item.key_hint}）？吊销后无法恢复。`;
+    if(!window.confirm(risk))return;
+    setWorking(true);setError('');
+    try{
+      await api('/collector/keys','DELETE',{id:item.id});
+      await loadKeys();
+      notify(`已吊销 ${item.device_id} 的采集密钥`);
+    }catch(err){setError((err as Error).message);}
+    finally{setWorking(false);}
+  }
+
+  async function handleRevokeLegacy() {
+    if(working||busy)return;
+    if(!window.confirm('确认吊销旧版通用采集密钥？使用该通用密钥的树莓派将立即停止上传数据。'))return;
+    setWorking(true);setError('');
+    try{
+      await api('/collector/keys','DELETE',{legacy:true});
+      await loadKeys();
+      notify('已吊销旧版通用采集密钥');
+    }catch(err){setError((err as Error).message);}
+    finally{setWorking(false);}
+  }
+
   return <section className="pilot-panel">
     <h2><KeyRound size={19}/> 树莓派采集密钥</h2>
-    <p className="pilot-hint">为单台插座生成仅限上传（upload_only）的采集密钥，填入树莓派网关即可同步。</p>
+    <p className="pilot-hint">为单台插座生成仅限上传（upload_only）的采集密钥，填入树莓派网关即可同步。请仔细核对设备编号，避免误发或覆盖现场运行设备密钥。</p>
     <form className="pilot-form" onSubmit={async e=>{
       e.preventDefault();
       if(working||busy)return;
       setWorking(true);setError('');
       try{
-        const res=await api('/collector/bind','POST',{device_id:device.trim()});
-        setIssued(res);notify(`已为 ${res.device_id} 生成新采集密钥`);
+        const res=await api('/collector/bind','POST',{
+          device_id:device.trim(),
+          note:note.trim(),
+          replace_existing:replaceExisting,
+        });
+        setIssued(res);
+        setDevice('');
+        setNote('');
+        setReplaceExisting(false);
+        await loadKeys();
+        notify(res.revoked_previous?`已为 ${res.device_id} 轮换密钥（同时吊销 ${res.revoked_previous} 个旧密钥）`:`已为 ${res.device_id} 生成新采集密钥`);
       }catch(err){setError((err as Error).message);}
       finally{setWorking(false);}
     }}>
-      <label>插座设备编号<input required value={device} onChange={e=>setDevice(e.target.value)} pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}"/></label>
+      <label>插座设备编号<input ref={deviceInputRef} required value={device} onChange={e=>setDevice(e.target.value)}
+        pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}" placeholder="例如 company-pi-01（请勿误填现场运行编号）"
+        autoComplete="off" spellCheck={false}/></label>
+      <label>密钥备注（可选）<input value={note} onChange={e=>setNote(e.target.value)} maxLength={60}
+        placeholder="可选备注，如：公司测试树莓派"/></label>
+      <label className="pilot-check pilot-key-check"><input type="checkbox" checked={replaceExisting}
+        onChange={e=>setReplaceExisting(e.target.checked)}/>同时吊销该设备编号下的旧密钥（轮换）</label>
       <button className="pilot-button pilot-primary" disabled={working||busy}>生成采集密钥</button>
     </form>
-    {issued&&<div className="pilot-form" style={{marginTop:12}}>
-      <label>设备 {issued.device_id} 密钥（离开页面后隐藏）<input readOnly value={issued.key} onFocus={e=>e.currentTarget.select()}/></label>
-      <button type="button" className="pilot-button" onClick={async()=>{try{await navigator.clipboard.writeText(issued.key);notify('已复制采集密钥');}catch{notify('请手动选中复制');}}}><Copy size={15}/>复制密钥</button>
-      <button type="button" className="pilot-button" onClick={()=>setIssued(null)}>隐藏</button>
+    {issued&&<div className="pilot-key-issued">
+      <div className="pilot-form">
+        <label>设备 {issued.device_id} 新密钥（离开页面后隐藏，请立即保存）<input readOnly value={issued.key} onFocus={e=>e.currentTarget.select()} spellCheck={false}/></label>
+        <button type="button" className="pilot-button" onClick={async()=>{try{await navigator.clipboard.writeText(issued.key);notify('已复制采集密钥');}catch{notify('请手动选中复制');}}}><Copy size={15}/>复制密钥</button>
+        <button type="button" className="pilot-button" onClick={()=>downloadCollectorKeyTxt(issued)}><ArrowDownToLine size={15}/>下载密钥存档</button>
+        <button type="button" className="pilot-button" onClick={()=>setIssued(null)}>隐藏</button>
+      </div>
     </div>}
+    <div className="pilot-key-list-wrap">
+      <h3>已签发采集密钥</h3>
+      {keysLoading?<p className="pilot-hint">正在读取采集密钥列表…</p>:
+      keys.length===0&&!legacyConfigured?<p className="pilot-hint">暂未签发采集密钥。</p>:
+      <ul className="pilot-key-list">
+        {keys.map(item=><li key={item.id} className="pilot-key-item">
+          <div className="pilot-key-meta">
+            <div className="pilot-key-title">
+              <strong>{item.device_id}</strong>
+              {item.device_name&&item.device_name!==item.device_id&&<span className="pilot-key-name">{item.device_name}</span>}
+              {item.pilot_bound&&<span className="pilot-key-badge pilot-key-badge-bound">看板已绑定</span>}
+              {item.gateway_online&&<span className="pilot-key-badge pilot-key-badge-online">在线上传中</span>}
+            </div>
+            <div className="pilot-key-details">
+              <span>摘要 <code>{item.key_hint}</code></span>
+              {item.note&&<span>备注：{item.note}</span>}
+              <span>签发时间：{stamp(item.created_at)}</span>
+              <span>最近上传：{item.last_upload_at?stamp(item.last_upload_at):'尚无上传'}</span>
+            </div>
+          </div>
+          <div className="pilot-actions">
+            <button type="button" className="pilot-button" disabled={working||busy} onClick={()=>{
+              setDevice(item.device_id);
+              setNote(item.note||'');
+              setReplaceExisting(true);
+              deviceInputRef.current?.scrollIntoView({behavior:'smooth',block:'center'});
+              deviceInputRef.current?.focus();
+            }}><RotateCw size={14}/>轮换</button>
+            <button type="button" className="pilot-button pilot-button-danger" disabled={working||busy}
+              onClick={()=>void handleRevoke(item)}><Trash2 size={14}/>吊销</button>
+          </div>
+        </li>)}
+        {legacyConfigured&&<li className="pilot-key-item pilot-key-item-legacy">
+          <div className="pilot-key-meta">
+            <div className="pilot-key-title">
+              <strong>旧版通用采集密钥</strong>
+              <span className="pilot-key-badge">不限设备编号</span>
+            </div>
+            <div className="pilot-key-details">
+              <span>兼容旧版 <code>ingest_key_hash</code> 配置；建议全部迁移为单设备密钥后吊销。</span>
+            </div>
+          </div>
+          <div className="pilot-actions">
+            <button type="button" className="pilot-button pilot-button-danger" disabled={working||busy}
+              onClick={()=>void handleRevokeLegacy()}><Trash2 size={14}/>吊销通用密钥</button>
+          </div>
+        </li>}
+      </ul>}
+    </div>
   </section>;
 }
 
@@ -494,7 +648,7 @@ export default function Pilot({api}: {api:Request}) {
             {bindingEdit&&<button className="pilot-button pilot-edit-cancel" onClick={()=>setBindingEdit(null)}>取消重命名</button>}
           </section>
           <AlertSettingsPanel api={api}/>
-          <CollectorKeyPanel key={binding?.device_id??'new'} defaultDevice={binding?.device_id??'washer-01'} api={api} busy={busy} notify={setMessage} setError={setError}/>
+          <CollectorKeyPanel api={api} busy={busy} notify={setMessage} setError={setError}/>
           <MembersPanel editors={editors} busy={busy} save={next=>void action(async()=>{
             const res=await api('/pilot/members','PUT',{editors:next});setEditors(res.editors);setMessage('协作成员名单已更新');
           })}/>

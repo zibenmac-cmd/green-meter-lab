@@ -42,6 +42,22 @@ type Status = {
   pending: number; mode: string; relay: string; reported_at: number; received_at: number;
 };
 
+const PILOT_CACHE_TTL = 15_000;
+const PILOT_CACHE_MAX = 32;
+type PilotCacheEntry = { expires: number; stats: any; chart: any; list: any[]; cycle: any };
+const pilotCache = new Map<string, PilotCacheEntry>();
+
+export function clearPilotCache(device?: string) {
+  if (!device) {
+    pilotCache.clear();
+    return;
+  }
+  const prefix = `${device}|`;
+  for (const key of pilotCache.keys()) {
+    if (key.startsWith(prefix)) pilotCache.delete(key);
+  }
+}
+
 function validateTime(value: unknown, max: number): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < MIN_TIME || value > max) {
     throw Error('时间无效，请核对树莓派时钟或输入时间');
@@ -108,6 +124,7 @@ export async function bindPilot(db: D1Database, data: any) {
   };
   const next = idx >= 0 ? current.map((b, i) => (i === idx ? binding : b)) : [...current, binding];
   await persistBindings(db, next, previous);
+  clearPilotCache(device);
   return { ...binding, bindings: next };
 }
 
@@ -117,6 +134,7 @@ export async function unbindPilot(db: D1Database, deviceId: unknown) {
   const next = current.filter(b => b.device_id !== device);
   if (next.length === current.length) throw Error('未找到该洗衣机绑定');
   await persistBindings(db, next, previous);
+  clearPilotCache(device);
   return { bindings: next };
 }
 
@@ -182,6 +200,7 @@ export async function syncPilot(db: D1Database, device: string, data: any) {
     WHERE excluded.reported_at>pilot_gateway_status.reported_at
   `).bind(device, reported, now, JSON.stringify(status)));
   await db.batch(statements);
+  clearPilotCache(device);
   return { accepted: events.length };
 }
 
@@ -330,6 +349,13 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
     ...(isManager ? { diagnostic, last_cloud_reading_at: row?.live_received ?? null } : {}),
   };
   if(query.get('live')==='1') return summary;
+  if(since) identifier(since);
+  const cacheKey = `${device}|${date}|${since || ''}|${row?.cycle_update || ''}|${isManager ? 'mgr' : 'pub'}`;
+  const cached = pilotCache.get(cacheKey);
+  if (cached && cached.expires > now) {
+    return {...summary, stats: cached.stats, chart: cached.chart, list: cached.list, cycle: cached.cycle};
+  }
+  if (cached) pilotCache.delete(cacheKey);
   const dayEnd = Math.min(end, now);
   const dayFrom = start - MAX_GAP;
   const dayTo = dayEnd + MAX_GAP;
@@ -361,7 +387,13 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
       marks: marksRes.results,
     };
   }
-  return {...summary, stats, chart, list:recent.results.map(visibleCycle), cycle:detail};
+  const list = recent.results.map(visibleCycle);
+  if (pilotCache.size >= PILOT_CACHE_MAX) {
+    const oldest = pilotCache.keys().next().value;
+    if (oldest !== undefined) pilotCache.delete(oldest);
+  }
+  pilotCache.set(cacheKey, { expires: now + PILOT_CACHE_TTL, stats, chart, list, cycle: detail });
+  return {...summary, stats, chart, list, cycle:detail};
 }
 
 export async function editCycle(db: D1Database, data: any, actorEmail: string | null = null) {
@@ -377,6 +409,7 @@ export async function editCycle(db: D1Database, data: any, actorEmail: string | 
     const id = crypto.randomUUID();
     await db.prepare("INSERT INTO pilot_wash_cycles(device_id,id,started_at,ended_at,outcome,event_at,source,updated_by) VALUES(?,?,?,?,'complete',?,'manual',?)")
       .bind(device,id,start,end,now,actorEmail).run();
+    clearPilotCache(device);
     return { id };
   }
   const id = identifier(data.cycle_id);
@@ -398,5 +431,6 @@ export async function editCycle(db: D1Database, data: any, actorEmail: string | 
         .bind(device,id,time,data.phase,actorEmail,device,id,device,id,time).run();
     }
   } else throw Error('未知洗程操作');
+  clearPilotCache(device);
   return {id};
 }

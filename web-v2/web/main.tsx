@@ -1,6 +1,6 @@
-import React,{useEffect,useMemo,useState}from'react';
+import React,{useCallback,useEffect,useMemo,useRef,useState}from'react';
 import{createRoot}from'react-dom/client';
-import{Zap,LayoutDashboard,Plug,ChartNoAxesCombined,Leaf,Database,Settings,ArrowUpRight,ArrowRight,Download,Upload,ChevronRight,ChevronLeft,CalendarDays,Wifi,WifiOff,Activity,Plus,X,Check,RefreshCw,Info,LockKeyhole,Copy,Clock3,Flame,Sparkles,Lightbulb,Monitor,Wind,Droplets,Target,LogOut,Menu,TriangleAlert,Cloud,Cpu,Building2,Trophy,ClipboardCheck}from'lucide-react';
+import{Zap,LayoutDashboard,Plug,ChartNoAxesCombined,Leaf,Database,Settings,ArrowUpRight,ArrowRight,Download,Upload,ChevronRight,ChevronLeft,CalendarDays,Wifi,WifiOff,Activity,Plus,X,Check,RefreshCw,Info,LockKeyhole,Copy,Clock3,Flame,Sparkles,Lightbulb,Monitor,Wind,Droplets,Target,LogOut,Menu,TriangleAlert,Cloud,Cpu,Building2,Trophy,ClipboardCheck,RotateCw,Trash2}from'lucide-react';
 import{CONFIG,DAY,dayKey,demoData,analyseRows,recommendations,csvRows,toCSV,dateRange}from'../lib/energy-v2.mjs';
 import{stateName,labelKey}from'../lib/learning-v2.mjs';
 import{forecastPower}from'../lib/power-forecast.mjs';
@@ -37,6 +37,29 @@ function Empty({title='还没有真实用电记录',text='接入树莓派网关�
 function Chart({values,labels,kind='line',unit='kWh',color='#2c7255',future=false,paired=false}:any){const[hover,setHover]=useState<number|null>(null);const w=760,h=234,left=45,right=15,top=18,bottom=195,max=Math.max(1,...values.filter(Number.isFinite))*1.16;const xx=(j:number)=>left+(j+.5)*(w-left-right)/Math.max(1,values.length),yy=(n:number)=>bottom-n/max*(bottom-top);let path='',segment=false;values.forEach((v:any,j:number)=>{if(!Number.isFinite(v)){segment=false;return}path+=(segment?'L':'M')+xx(j)+','+yy(v)+' ';segment=true});const id=React.useId().replaceAll(':','');return <div className="chart"><svg viewBox={`0 0 ${w} ${h}`} role="img" aria-label={unit+'趋势图'} onMouseLeave={()=>setHover(null)} onMouseMove={e=>{const r=e.currentTarget.getBoundingClientRect(),x=(e.clientX-r.left)/r.width*w;setHover(Math.max(0,Math.min(values.length-1,Math.floor((x-left)/(w-left-right)*values.length))))}}><defs><linearGradient id={id} x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor={color} stopOpacity=".17"/><stop offset="1" stopColor={color} stopOpacity="0"/></linearGradient></defs>{[0,.25,.5,.75,1].map(f=><g key={f}><line x1={left} x2={w-right} y1={bottom-f*(bottom-top)} y2={bottom-f*(bottom-top)} stroke="#e5e9e0" strokeDasharray="3 5"/><text x={left-10} y={bottom-f*(bottom-top)+4} textAnchor="end">{fmt(max*f,max<8?1:0)}</text></g>)}{kind==='bars'?values.map((v:any,j:number)=>Number.isFinite(v)&&<g key={j}><rect x={xx(j)-Math.min(20,260/values.length)} y={yy(v)} width={Math.min(40,520/values.length)} height={bottom-yy(v)} rx="5" fill={paired?(j%2?'#d9ac77':color):j===values.length-1?'#c2d5a1':color} opacity={hover!==null&&j!==hover ? 0.45 : 1}/></g>):<>{values.length>1&&values.every(Number.isFinite)&&<path d={path+`L${xx(values.length-1)},${bottom} L${xx(0)},${bottom}Z`} fill={`url(#${id})`}/>}<path d={path} stroke={color} fill="none" strokeWidth="2.4" strokeDasharray={future?'6 4':undefined} strokeLinejoin="round"/></>}{labels.map((l:string,j:number)=>(paired?j%2===0:(j%Math.max(1,Math.ceil(labels.length/7))===0||j===labels.length-1))&&<text key={j} x={xx(j)} y={220} textAnchor="middle">{l}</text>)}{hover!=null&&Number.isFinite(values[hover])&&<><line x1={xx(hover)} x2={xx(hover)} y1={top} y2={bottom} stroke="#9aaf98" strokeDasharray="3 3"/><circle cx={xx(hover)} cy={yy(values[hover])} r="4" fill={color}/></>}</svg>{hover!=null&&Number.isFinite(values[hover])&&<div className="chart-tip">{labels[hover]} · {fmt(values[hover])} {unit}</div>}{!values.some(Number.isFinite)&&<div className="chart-empty">等待有效数据</div>}</div>}
 function Wave({values,color}:any){const a=Array.isArray(values)?values:[],min=Math.min(...a,0),max=Math.max(...a,1),y=(n:number)=>145-(n-min)/(max-min)*125;return <svg className="wave" viewBox="0 0 600 170" role="img" aria-label="原始 ADC 波形"><line x1="45" x2="590" y1={y(0)} y2={y(0)} stroke="#dce5d8" strokeDasharray="4 5"/><text x="4" y="24">{fmt(max,0)}</text><text x="4" y="145">{fmt(min,0)}</text><path d={a.map((n:number,j:number)=>(j?'L':'M')+(45+j/127*545)+','+y(n)).join(' ')} fill="none" stroke={color} strokeWidth="2"/></svg>}
 
+type GatewayKeyItem = {
+  id:string;
+  device_id:string;
+  device_name:string|null;
+  pilot_bound:boolean;
+  created_at:number|null;
+  key_hint:string;
+  note:string|null;
+  scope:string;
+  last_upload_at:number|null;
+  gateway_online:boolean;
+};
+
+type GatewayCredential = {
+  id?:string;
+  device_id:string;
+  key:string;
+  key_hint?:string;
+  note?:string|null;
+  created_at?:number;
+  revoked_previous?:number;
+};
+
 function GatewaySetup({enabled,openSetup,busy,run,notify}:{
   enabled:boolean;
   openSetup:()=>void;
@@ -45,7 +68,30 @@ function GatewaySetup({enabled,openSetup,busy,run,notify}:{
   notify:(message:string)=>void;
 }) {
   const [deviceId,setDeviceId]=useState('');
-  const [credential,setCredential]=useState<{device_id:string;key:string}|null>(null);
+  const [note,setNote]=useState('');
+  const [replaceExisting,setReplaceExisting]=useState(false);
+  const [credential,setCredential]=useState<GatewayCredential|null>(null);
+  const [keys,setKeys]=useState<GatewayKeyItem[]>([]);
+  const [legacyConfigured,setLegacyConfigured]=useState(false);
+  const [keysAccessible,setKeysAccessible]=useState(false);
+  const deviceInputRef=useRef<HTMLInputElement>(null);
+
+  const loadKeys=useCallback(async()=>{
+    if(!enabled)return;
+    try{
+      const r=await fetch('/api/collector/keys');
+      if(r.status===403||r.status===401){setKeysAccessible(false);return;}
+      if(!r.ok)return;
+      const b:any=await r.json();
+      setKeys(Array.isArray(b?.keys)?b.keys:[]);
+      setLegacyConfigured(Boolean(b?.legacy_key_configured));
+      setKeysAccessible(true);
+    }catch{
+      // ignore transient network errors on initial background key listing
+    }
+  },[enabled]);
+
+  useEffect(()=>{void loadKeys();},[loadKeys]);
 
   async function copyKey() {
     if (!credential) return;
@@ -57,35 +103,139 @@ function GatewaySetup({enabled,openSetup,busy,run,notify}:{
     }
   }
 
+  function downloadKeyTxt(item: GatewayCredential) {
+    const content = [
+      `设备编号: ${item.device_id}`,
+      `采集密钥: ${item.key}`,
+      `备注: ${item.note || '无'}`,
+      `签发时间: ${clock(item.created_at ?? Date.now())}`,
+      `站点地址: ${location.origin}`,
+    ].join('\r\n');
+    download(content, `${item.device_id}-key.txt`, 'text/plain;charset=utf-8');
+  }
+
+  function revokeKey(item: GatewayKeyItem) {
+    const warn = (item.gateway_online || item.pilot_bound)
+      ? `警告：设备「${item.device_id}」${item.gateway_online ? '当前正在在线上传' : '已绑定洗衣机看板'}，吊销该密钥（${item.key_hint}）将立即导致对应树莓派停止上传数据！确认吊销？`
+      : `确认吊销设备「${item.device_id}」的采集密钥（${item.key_hint}）？吊销后无法恢复。`;
+    if (!window.confirm(warn)) return;
+    void run(async () => {
+      await api('/collector/keys', 'DELETE', { id: item.id });
+      await loadKeys();
+      notify(`已吊销 ${item.device_id} 的采集密钥`);
+    });
+  }
+
+  function revokeLegacy() {
+    if (!window.confirm('确认吊销旧版通用采集密钥？使用该通用密钥的树莓派将立即停止上传数据。')) return;
+    void run(async () => {
+      await api('/collector/keys', 'DELETE', { legacy: true });
+      await loadKeys();
+      notify('已吊销旧版通用采集密钥');
+    });
+  }
+
   return <div className="form-body gateway-setup">
     <ol className="gateway-steps">
       <li>树莓派连接校园网，USB 无线网卡连接插座热点。</li>
       <li>输入网关配置里的设备编号，生成采集密钥。</li>
       <li>在树莓派网关配置向导中启用 Cloudflare 同步，填写本站地址和采集密钥。</li>
     </ol>
-    {enabled?<form className="gateway-form" onSubmit={e=>{
+    {enabled?<form className="gateway-form gateway-form-rich" onSubmit={e=>{
       e.preventDefault();
       void run(async()=>{
-        const result=await api('/collector/bind','POST',{device_id:deviceId.trim()});
+        const result=await api('/collector/bind','POST',{
+          device_id:deviceId.trim(),
+          note:note.trim(),
+          replace_existing:replaceExisting,
+        });
         setCredential(result);
-        notify('设备专用密钥已生成，请复制到树莓派。');
+        setDeviceId('');
+        setNote('');
+        setReplaceExisting(false);
+        await loadKeys();
+        notify(result.revoked_previous?`已为 ${result.device_id} 轮换密钥（吊销 ${result.revoked_previous} 个旧密钥）`:'设备专用密钥已生成，请复制到树莓派。');
       });
     }}>
-      <label>设备编号
-        <input value={deviceId} onChange={e=>setDeviceId(e.target.value)} placeholder="例如 washer-01" required maxLength={64}
-          pattern={"[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}"} autoComplete="off" spellCheck={false}/>
-      </label>
-      <button className="button primary" disabled={busy}><LockKeyhole size={15}/>生成采集密钥</button>
+      <div className="form-pair">
+        <label>设备编号
+          <input ref={deviceInputRef} value={deviceId} onChange={e=>setDeviceId(e.target.value)}
+            placeholder="例如 company-pi-01（请勿误填现场运行编号）" required maxLength={64}
+            pattern={"[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}"} autoComplete="off" spellCheck={false}/>
+        </label>
+        <label>密钥备注（可选）
+          <input value={note} onChange={e=>setNote(e.target.value)} maxLength={60}
+            placeholder="可选备注，如：公司测试树莓派"/>
+        </label>
+      </div>
+      <div className="gateway-form-actions">
+        <label className="gateway-check">
+          <input type="checkbox" checked={replaceExisting} onChange={e=>setReplaceExisting(e.target.checked)}/>
+          同时吊销该设备编号下的旧密钥（轮换）
+        </label>
+        <button className="button primary" disabled={busy}><LockKeyhole size={15}/>生成采集密钥</button>
+      </div>
     </form>:<button className="button primary" onClick={openSetup}><LockKeyhole size={15}/>进入真实记录配置</button>}
     {enabled&&credential&&<div className="gateway-key">
       <label>设备 {credential.device_id} 的采集密钥
         <input value={credential.key} onFocus={e=>e.currentTarget.select()} readOnly spellCheck={false}/>
       </label>
       <div className="button-row">
-        <button className="button" onClick={()=>void copyKey()}><Copy size={14}/>复制密钥</button>
-        <button className="text-button" onClick={()=>setCredential(null)}>隐藏密钥</button>
+        <button type="button" className="button" onClick={()=>void copyKey()}><Copy size={14}/>复制密钥</button>
+        <button type="button" className="button" onClick={()=>downloadKeyTxt(credential)}><Download size={14}/>下载密钥存档</button>
+        <button type="button" className="text-button" onClick={()=>setCredential(null)}>隐藏密钥</button>
       </div>
       <p>离开此页后密钥将隐藏，请先保存到树莓派。</p>
+    </div>}
+    {enabled&&keysAccessible&&<div className="gateway-key-list-wrap">
+      <h3>已签发采集密钥</h3>
+      {keys.length===0&&!legacyConfigured?<p className="helper">暂未签发采集密钥。</p>:
+      <ul className="gateway-key-list">
+        {keys.map(item=><li key={item.id} className="gateway-key-item">
+          <div className="gateway-key-meta">
+            <div className="gateway-key-title">
+              <strong>{item.device_id}</strong>
+              {item.device_name&&item.device_name!==item.device_id&&<span>{item.device_name}</span>}
+              {item.pilot_bound&&<span className="tag">看板已绑定</span>}
+              {item.gateway_online&&<span className="tag gateway-tag-online">在线上传中</span>}
+            </div>
+            <div className="gateway-key-details">
+              <span>摘要 <code>{item.key_hint}</code></span>
+              {item.note&&<span>备注：{item.note}</span>}
+              <span>签发：{clock(item.created_at)}</span>
+              <span>最近上传：{item.last_upload_at?clock(item.last_upload_at):'尚无上传'}</span>
+            </div>
+          </div>
+          <div className="button-row">
+            <button type="button" className="button" disabled={busy} onClick={()=>{
+              setDeviceId(item.device_id);
+              setNote(item.note||'');
+              setReplaceExisting(true);
+              deviceInputRef.current?.scrollIntoView({behavior:'smooth',block:'center'});
+              deviceInputRef.current?.focus();
+            }}><RotateCw size={13}/>轮换</button>
+            <button type="button" className="button gateway-danger" disabled={busy} onClick={()=>revokeKey(item)}>
+              <Trash2 size={13}/>吊销
+            </button>
+          </div>
+        </li>)}
+        {legacyConfigured&&<li className="gateway-key-item gateway-key-item-legacy">
+          <div className="gateway-key-meta">
+            <div className="gateway-key-title">
+              <strong>旧版通用采集密钥</strong>
+              <span className="tag amber">不限设备编号</span>
+            </div>
+            <div className="gateway-key-details">
+              <span>兼容旧版 <code>ingest_key_hash</code>；建议迁移为单设备密钥后吊销。</span>
+            </div>
+          </div>
+          <div className="button-row">
+            <button type="button" className="button gateway-danger" disabled={busy} onClick={revokeLegacy}>
+              <Trash2 size={13}/>吊销通用密钥
+            </button>
+          </div>
+        </li>}
+      </ul>}
     </div>}
   </div>
 }
@@ -94,7 +244,7 @@ function App(){
  const[tab,setTab]=useState(()=>visibleNav.some(n=>n.id===location.hash.slice(1))?location.hash.slice(1):isAdminView?'data':'overview'),[mode,setMode]=useState<'demo'|'real'>(()=>isAdminView||localStorage.getItem('gml-mode')==='real'?'real':'demo'),[from,setFrom]=useState(ago(6)),[to,setTo]=useState(ago(0)),[preset,setPreset]=useState('7'),[cfg,setCfg]=useState<any>(CONFIG),[draft,setDraft]=useState<any>(CONFIG),[server,setServer]=useState<any>(null),[catalog,setCatalog]=useState<any[]>([]),[learn,setLearn]=useState<any>({captures:[]}),[realLive,setRealLive]=useState<any>({devices:[],recent:[]}),[auth,setAuth]=useState(false),[login,setLogin]=useState(false),[authStatus,setAuthStatus]=useState<AuthStatus|null>(null),[error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[tick,setTick]=useState(0),[now,setNow]=useState(Date.now()),[name,setName]=useState(''),[rated,setRated]=useState(''),[selected,setSelected]=useState(''),[state,setState]=useState('running'),[highOnly,setHighOnly]=useState(false),[showMenu,setShowMenu]=useState(false),[importState,setImportState]=useState('unknown'),[importAppliance,setImportAppliance]=useState(''),[scope,setScope]=useState<{floor:string;level:'appliance'|'floor'}>({floor:'',level:'appliance'});
  const demo=useMemo(()=>demoData(Date.now(),31),[]),demoStats=useMemo<any>(()=>{try{return analyseRows(demo.rows,demo.appliances,from,to,cfg)}catch(e){return{daily:[],appliances:[],kwh:0,covered_seconds:0,error:(e as Error).message}}},[demo,from,to,cfg]);
  const fullDemo=useMemo(()=>analyseRows(demo.rows,demo.appliances,ago(30),ago(0),cfg),[demo,cfg]);
- const campus=useCampus({mode,auth,tick,scope,api,base:fullDemo,refreshRoot:()=>setTick(x=>x+1)}),scopedDemo=useMemo(()=>demoScopedStats(demoStats,campus.roster,scope),[demoStats,campus.roster,scope]);
+ const campus=useCampus({mode,auth,tick,scope,api,base:fullDemo,refreshRoot:()=>setTick(x=>x+1),tab}),scopedDemo=useMemo(()=>demoScopedStats(demoStats,campus.roster,scope),[demoStats,campus.roster,scope]);
  const stats=mode==='demo'?scopedDemo:server||{daily:[],appliances:[],locations:[],kwh:0,reference_kwh:0,covered_seconds:0,peak:0,records:0,gaps:0,resets:0},appliances=mode==='demo'?demo.appliances:catalog,observed=[...(stats.appliances||[])].sort((a:any,b:any)=>b.kwh-a.kwh),list=observed.filter((a:any)=>!highOnly||Math.max(a.rated_power||0,a.peak)>=cfg.threshold),insights=recommendations({...stats,appliances:scope.level==='floor'?(stats.locations||[]).map((r:any)=>({...r,name:r.name,covered_seconds:r.seconds,high_seconds:0,unknown_seconds:0,standby_kwh:0,peak:0})):stats.appliances},cfg);
  const composition=scope.level==='floor'?(stats.locations||[]).map((r:any)=>({...r,name:r.name})):observed;
  const scopeQuery=new URLSearchParams(scope).toString();
@@ -105,7 +255,47 @@ function App(){
  useEffect(()=>{localStorage.setItem('gml-mode',mode)},[mode]);
  useEffect(()=>{if(!message)return;const t=setTimeout(()=>setMessage(''),6500);return()=>clearTimeout(t)},[message]);
  useEffect(()=>{if(!auth)return;Promise.all([api('/config'),api('/appliances')]).then(([c,a])=>{setCfg(c);setDraft(c);setCatalog(a)}).catch(e=>setError(e.message))},[auth,tick]);
- useEffect(()=>{setServer(null);if(mode!=='real'||!auth)return;let alive=true;const fetchAll=async()=>{try{const [s,l,learning]=await Promise.all([api(`/analytics?from=${from}&to=${to}&${scopeQuery}`),api('/live?'+scopeQuery),api('/learning')]);if(alive){setServer(s);setRealLive(l);setLearn(learning);setError('')}}catch(e){if(alive){setServer(null);setError((e as Error).message)}}};void fetchAll();const timer=setInterval(fetchAll,learn.job?.status==='capturing'?3000:10000);return()=>{alive=false;clearInterval(timer)}},[mode,auth,from,to,tick,learn.job?.status,scopeQuery]);
+ const needsAnalytics=['overview','devices','insights','data'].includes(tab);
+ const needsLive=['overview','monitor','learning','data'].includes(tab);
+ const needsLearning=['monitor','learning'].includes(tab);
+ useEffect(()=>{
+  if(mode!=='real'||!auth||!needsAnalytics){if(mode!=='real'||!auth)setServer(null);return;}
+  let alive=true,inFlight=false;
+  const loadAnalytics=async(force=false)=>{
+   if(inFlight||(!force&&typeof document!=='undefined'&&document.hidden))return;
+   inFlight=true;
+   try{const s=await api(`/analytics?from=${from}&to=${to}&${scopeQuery}`);if(alive){setServer(s);setError('');}}
+   catch(e){if(alive){setServer(null);setError((e as Error).message);}}
+   finally{inFlight=false;}
+  };
+  void loadAnalytics(true);
+  const timer=setInterval(()=>void loadAnalytics(false),60_000);
+  return()=>{alive=false;clearInterval(timer);};
+ },[mode,auth,from,to,tick,scopeQuery,needsAnalytics]);
+ useEffect(()=>{
+  if(mode!=='real'||!auth||!needsLive){if(mode!=='real'||!auth){setRealLive({devices:[],recent:[]});setLearn({captures:[]});}return;}
+  let alive=true,inFlight=false,lastFetchedAt=0;
+  const loadLive=async(force=false)=>{
+   if(inFlight||(!force&&typeof document!=='undefined'&&document.hidden))return;
+   inFlight=true;
+   try{
+    const[l,learning]=await Promise.all([api('/live?'+scopeQuery),needsLearning?api('/learning'):Promise.resolve(null)]);
+    lastFetchedAt=Date.now();
+    if(alive){setRealLive(l);if(learning)setLearn(learning);setError('');}
+   }catch(e){if(alive)setError((e as Error).message);}
+   finally{inFlight=false;}
+  };
+  const onVisible=()=>{
+   if(typeof document!=='undefined'&&!document.hidden&&Date.now()-lastFetchedAt>=5_000)void loadLive(true);
+  };
+  void loadLive(true);
+  const timer=setInterval(()=>void loadLive(false),learn.job?.status==='capturing'?3_000:20_000);
+  if(typeof document!=='undefined')document.addEventListener('visibilitychange',onVisible);
+  return()=>{
+   alive=false;clearInterval(timer);
+   if(typeof document!=='undefined')document.removeEventListener('visibilitychange',onVisible);
+  };
+ },[mode,auth,tick,scopeQuery,needsLive,needsLearning,learn.job?.status]);
  useEffect(()=>{if(appliances.length&&!appliances.some(a=>a.id===selected))setSelected(appliances.find(a=>a.id!=='unknown')?.id||'')},[appliances,selected]);
  function period(n:string){setPreset(n);setFrom(ago(Number(n)-1));setTo(ago(0))}
  function needAuth(){if(!auth){setLogin(true);return false}if(mode==='demo'){setMessage('请先切换到真实记录，再管理你的设备和数据。');return false}return true}

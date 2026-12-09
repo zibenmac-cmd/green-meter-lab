@@ -62,11 +62,31 @@ th{font-size:12px;color:#7b8c73;background:#f7f9f3}td{font-size:13px;color:#435e
 }
 
 .gateway-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px; }
+.gateway-form-rich { grid-template-columns: 1fr; gap: 12px; }
+.gateway-form-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gateway-check { display: inline-flex; align-items: center; gap: 7px; color: #465d4f; font-size: 12px; cursor: pointer; }
+.gateway-check input[type="checkbox"] { width: 15px; height: 15px; margin: 0; }
 .gateway-form label,
 .gateway-key label { display: grid; gap: 6px; color: #586c59; font-size: 12px; }
 .gateway-key { margin-top: 18px; padding: 14px; border-radius: 8px; background: #f1f5ed; }
 .gateway-key input { font-family: monospace; }
 .gateway-key p { margin: 9px 0 0; color: #586c59; font-size: 11px; line-height: 1.5; }
+.gateway-key-list-wrap { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.gateway-key-list-wrap h3 { margin: 0 0 10px; font-size: 13px; font-weight: 650; color: #244f3e; }
+.gateway-key-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; }
+.gateway-key-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 8px; background: #fafcf9; }
+.gateway-key-item-legacy { background: #fbf7ed; border-color: #e6d7b8; }
+.gateway-key-meta { min-width: 0; display: grid; gap: 4px; }
+.gateway-key-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 13px; color: #233c32; }
+.gateway-key-details { display: flex; flex-wrap: wrap; gap: 5px 12px; font-size: 11px; color: #617462; }
+.gateway-key-details code { font-family: monospace; background: #edf3ea; padding: 1px 5px; border-radius: 4px; color: #224b3a; }
+.gateway-tag-online { background: #dcf2e3; color: #17653e; }
+.gateway-danger { color: #8c3322; border-color: #e1c3bc; }
+.gateway-danger:hover { background: #f9eae6; }
+
+@media (max-width: 760px) {
+  .gateway-key-item { flex-direction: column; align-items: flex-start; }
+}
 
 @media (max-width: 460px) {
   .gateway-flow { padding-inline: 8px; }
