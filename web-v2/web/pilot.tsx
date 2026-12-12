@@ -4,6 +4,7 @@ import { dayKey, ZONE } from '../lib/energy-v2.mjs';
 import AdminSignIn, { authStatusPath, type AuthStatus } from './admin-sign-in';
 import PilotSidebar, { pilotSection, type PilotSection } from './pilot-nav';
 import { AlertSettingsPanel, WasherSticker } from './pilot-tools';
+import { D1_QUOTA_COOLDOWN_MS, formatApiError, isQuotaError } from './quota-guard';
 import './pilot.css';
 
 type Request = (path: string, method?: string, data?: unknown) => Promise<any>;
@@ -197,6 +198,49 @@ type IssuedCollectorKey = {
   revoked_previous?: number;
 };
 
+type UnifiedDeviceItem = {
+  device_id: string;
+  name: string;
+  registered: boolean;
+  registered_name: string | null;
+  kind: 'appliance' | 'floor' | null;
+  created_at: number | null;
+  floor_number: number | null;
+  pilot_bound: boolean;
+  pilot_name: string | null;
+  key_count: number;
+  key_hints: string[];
+  unkeyed_active: boolean;
+  gateway_online: boolean;
+  collecting: boolean;
+  power: number | null;
+  quality: string | null;
+  state: string;
+  connection: string | null;
+  mode: string | null;
+  pending: number | null;
+  last_reading_at: number | null;
+  last_gateway_at: number | null;
+  last_upload_at: number | null;
+};
+
+type InventorySummary = {
+  total_devices: number;
+  online_meters: number;
+  collecting_meters: number;
+  registered_devices: number;
+  pilot_bound_devices: number;
+  dedicated_keys: number;
+  legacy_key_configured: boolean;
+};
+
+const deviceStates: Record<string, string> = {
+  running: '运行中',
+  standby: '待机',
+  off: '关闭',
+  unknown: '状态未知',
+};
+
 function downloadCollectorKeyTxt(issued: { device_id: string; key: string; note?: string | null; created_at?: number }) {
   const content = [
     `设备编号: ${issued.device_id}`,
@@ -213,26 +257,32 @@ function downloadCollectorKeyTxt(issued: { device_id: string; key: string; note?
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function CollectorKeyPanel({api, busy, notify, setError}: {
-  api:Request; busy:boolean; notify:(msg:string)=>void; setError:(msg:string)=>void;
+function CollectorKeyPanel({api, busy, notify, setError, onRefresh}: {
+  api:Request; busy:boolean; notify:(msg:string)=>void; setError:(msg:string)=>void; onRefresh:()=>void;
 }) {
   const [device,setDevice]=useState('');
   const [note,setNote]=useState('');
   const [replaceExisting,setReplaceExisting]=useState(false);
   const [issued,setIssued]=useState<IssuedCollectorKey|null>(null);
   const [keys,setKeys]=useState<CollectorKeyItem[]>([]);
+  const [devices,setDevices]=useState<UnifiedDeviceItem[]>([]);
+  const [summary,setSummary]=useState<InventorySummary|null>(null);
   const [legacyConfigured,setLegacyConfigured]=useState(false);
   const [keysLoading,setKeysLoading]=useState(true);
   const [working,setWorking]=useState(false);
+  const [renamingId,setRenamingId]=useState<string|null>(null);
+  const [renameValue,setRenameValue]=useState('');
   const deviceInputRef=useRef<HTMLInputElement>(null);
 
   const loadKeys=useCallback(async()=>{
     try{
       const res=await api('/collector/keys');
       setKeys(Array.isArray(res?.keys)?res.keys:[]);
+      setDevices(Array.isArray(res?.devices)?res.devices:[]);
+      setSummary(res?.summary??null);
       setLegacyConfigured(Boolean(res?.legacy_key_configured));
     }catch(err){
-      setError((err as Error).message);
+      setError(formatApiError(err));
     }finally{
       setKeysLoading(false);
     }
@@ -251,7 +301,7 @@ function CollectorKeyPanel({api, busy, notify, setError}: {
       await api('/collector/keys','DELETE',{id:item.id});
       await loadKeys();
       notify(`已吊销 ${item.device_id} 的采集密钥`);
-    }catch(err){setError((err as Error).message);}
+    }catch(err){setError(formatApiError(err));}
     finally{setWorking(false);}
   }
 
@@ -263,51 +313,174 @@ function CollectorKeyPanel({api, busy, notify, setError}: {
       await api('/collector/keys','DELETE',{legacy:true});
       await loadKeys();
       notify('已吊销旧版通用采集密钥');
-    }catch(err){setError((err as Error).message);}
+    }catch(err){setError(formatApiError(err));}
+    finally{setWorking(false);}
+  }
+
+  async function handleRenameSubmit(e: FormEvent, deviceId: string) {
+    e.preventDefault();
+    if(working||busy)return;
+    setWorking(true);setError('');
+    try{
+      await api('/collector/devices','POST',{device_id:deviceId,name:renameValue.trim()});
+      setRenamingId(null);
+      setRenameValue('');
+      await loadKeys();
+      onRefresh();
+      notify(`已更新 ${deviceId} 的设备名称`);
+    }catch(err){setError(formatApiError(err));}
+    finally{setWorking(false);}
+  }
+
+  async function handleTogglePilot(item: UnifiedDeviceItem) {
+    if(working||busy||item.kind==='floor')return;
+    if(item.pilot_bound&&!window.confirm(`确认解绑「${item.name}」（${item.device_id}）的洗衣机看板？历史洗程与电量记录会保留。`))return;
+    setWorking(true);setError('');
+    try{
+      if(item.pilot_bound){
+        await api('/pilot/binding','DELETE',{device_id:item.device_id});
+        notify(`已解绑 ${item.device_id} 的洗衣机看板`);
+      }else{
+        await api('/pilot/binding','PUT',{device_id:item.device_id,name:item.name});
+        notify(`已将 ${item.device_id} 绑定到洗衣机看板`);
+      }
+      await loadKeys();
+      onRefresh();
+    }catch(err){setError(formatApiError(err));}
+    finally{setWorking(false);}
+  }
+
+  async function handleDeleteDevice(item: UnifiedDeviceItem) {
+    if(working||busy)return;
+    const keyNote=item.key_count>0?`并吊销其 ${item.key_count} 个专属密钥`:'';
+    if(!window.confirm(`确认移除闲置设备「${item.name}」（${item.device_id}）的台账与在线快照${keyNote}？历史电量记录 readings_v2 会保留。`))return;
+    setWorking(true);setError('');
+    try{
+      await api('/collector/devices','DELETE',{device_id:item.device_id});
+      await loadKeys();
+      onRefresh();
+      notify(`已移除闲置设备记录 ${item.device_id}`);
+    }catch(err){setError(formatApiError(err));}
     finally{setWorking(false);}
   }
 
   return <section className="pilot-panel">
-    <h2><KeyRound size={19}/> 树莓派采集密钥</h2>
-    <p className="pilot-hint">为单台插座生成仅限上传（upload_only）的采集密钥，填入树莓派网关即可同步。请仔细核对设备编号，避免误发或覆盖现场运行设备密钥。</p>
-    <form className="pilot-form" onSubmit={async e=>{
-      e.preventDefault();
-      if(working||busy)return;
-      setWorking(true);setError('');
-      try{
-        const res=await api('/collector/bind','POST',{
-          device_id:device.trim(),
-          note:note.trim(),
-          replace_existing:replaceExisting,
-        });
-        setIssued(res);
-        setDevice('');
-        setNote('');
-        setReplaceExisting(false);
-        await loadKeys();
-        notify(res.revoked_previous?`已为 ${res.device_id} 轮换密钥（同时吊销 ${res.revoked_previous} 个旧密钥）`:`已为 ${res.device_id} 生成新采集密钥`);
-      }catch(err){setError((err as Error).message);}
-      finally{setWorking(false);}
-    }}>
-      <label>插座设备编号<input ref={deviceInputRef} required value={device} onChange={e=>setDevice(e.target.value)}
-        pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}" placeholder="例如 company-pi-01（请勿误填现场运行编号）"
-        autoComplete="off" spellCheck={false}/></label>
-      <label>密钥备注（可选）<input value={note} onChange={e=>setNote(e.target.value)} maxLength={60}
-        placeholder="可选备注，如：公司测试树莓派"/></label>
-      <label className="pilot-check pilot-key-check"><input type="checkbox" checked={replaceExisting}
-        onChange={e=>setReplaceExisting(e.target.checked)}/>同时吊销该设备编号下的旧密钥（轮换）</label>
-      <button className="pilot-button pilot-primary" disabled={working||busy}>生成采集密钥</button>
-    </form>
-    {issued&&<div className="pilot-key-issued">
-      <div className="pilot-form">
-        <label>设备 {issued.device_id} 新密钥（离开页面后隐藏，请立即保存）<input readOnly value={issued.key} onFocus={e=>e.currentTarget.select()} spellCheck={false}/></label>
-        <button type="button" className="pilot-button" onClick={async()=>{try{await navigator.clipboard.writeText(issued.key);notify('已复制采集密钥');}catch{notify('请手动选中复制');}}}><Copy size={15}/>复制密钥</button>
-        <button type="button" className="pilot-button" onClick={()=>downloadCollectorKeyTxt(issued)}><ArrowDownToLine size={15}/>下载密钥存档</button>
-        <button type="button" className="pilot-button" onClick={()=>setIssued(null)}>隐藏</button>
+    <div className="pilot-panel-head">
+      <div>
+        <h2><KeyRound size={19}/> 设备、运行电表与采集密钥统一管理</h2>
+        <p className="pilot-hint">集中查看所有运行中电表、已登记设备、洗衣机看板绑定与树莓派上传密钥。</p>
       </div>
+      <button type="button" className="pilot-button" disabled={working||busy} onClick={()=>void loadKeys()}><RotateCw size={14}/>刷新台账</button>
+    </div>
+    {summary&&<div className="pilot-inventory-summary">
+      <div><span>在线运行电表</span><strong>{summary.online_meters} <small>台</small></strong><small>采集中 {summary.collecting_meters} 台</small></div>
+      <div><span>已注册 / 发现设备</span><strong>{summary.total_devices} <small>台</small></strong><small>已登记 {summary.registered_devices} 台</small></div>
+      <div><span>看板已绑定</span><strong>{summary.pilot_bound_devices} <small>台</small></strong><small>洗衣机监测展示</small></div>
+      <div><span>专属密钥</span><strong>{summary.dedicated_keys} <small>个</small></strong><small>通用旧密钥：{legacyConfigured?'已启用':'未启用'}</small></div>
     </div>}
     <div className="pilot-key-list-wrap">
-      <h3>已签发采集密钥</h3>
+      <h3>设备与电表统一台账</h3>
+      {keysLoading?<p className="pilot-hint">正在读取后台设备台账…</p>:
+      devices.length===0?<p className="pilot-hint">暂未发现任何设备或运行电表。</p>:
+      <ul className="pilot-key-list">
+        {devices.map(item=><li key={item.device_id} className="pilot-key-item pilot-device-row">
+          <div className="pilot-key-meta">
+            <div className="pilot-key-title">
+              <strong>{item.device_id}</strong>
+              {item.name&&item.name!==item.device_id&&<span className="pilot-key-name">{item.name}</span>}
+              {item.collecting
+                ?<span className="pilot-key-badge pilot-key-badge-online">在线采集中 · {item.power!=null?`${number(item.power,1)} W`:'—'}</span>
+                :item.gateway_online
+                ?<span className="pilot-key-badge pilot-key-badge-online">网关在线</span>
+                :<span className="pilot-key-badge">离线</span>}
+              <span className="pilot-key-badge">
+                {item.kind==='floor'?'楼层总表':item.registered?'已注册插座':'未登记'}
+                {item.floor_number!=null?` · 第 ${item.floor_number} 层`:''}
+              </span>
+              {item.pilot_bound&&<span className="pilot-key-badge pilot-key-badge-bound">看板已绑定</span>}
+              {item.key_count>0
+                ?<span className="pilot-key-badge pilot-key-badge-bound">专属密钥 {item.key_count} 个</span>
+                :item.unkeyed_active&&legacyConfigured
+                ?<span className="pilot-key-badge pilot-key-badge-warn">无专属密钥（可能使用通用旧密钥）</span>
+                :<span className="pilot-key-badge">无专属密钥</span>}
+            </div>
+            <div className="pilot-key-details">
+              <span>显示名称：{item.name}</span>
+              <span>状态：{deviceStates[item.state]??item.state}</span>
+              {item.mode&&<span>联网：{item.mode==='pi-hotspot'?'方案1·热点':item.mode==='socket-wifi'?'方案2·插座WiFi':item.mode}</span>}
+              {!item.mode&&item.connection&&<span>连接：{item.connection}</span>}
+              {item.pending!=null&&<span>待补传：{item.pending} 条</span>}
+              <span>最近上报：{item.last_upload_at?stamp(item.last_upload_at):'尚无上传'}</span>
+            </div>
+            {renamingId===item.device_id&&<form className="pilot-form pilot-rename-form" onSubmit={e=>void handleRenameSubmit(e,item.device_id)}>
+              <label>设备名称<input required maxLength={32} value={renameValue} onChange={e=>setRenameValue(e.target.value)}/></label>
+              <button className="pilot-button pilot-primary" disabled={working||busy}>保存名称</button>
+              <button type="button" className="pilot-button" onClick={()=>{setRenamingId(null);setRenameValue('');}}>取消</button>
+            </form>}
+          </div>
+          <div className="pilot-actions">
+            <button type="button" className="pilot-button" disabled={working||busy} onClick={()=>{
+              setRenamingId(item.device_id);
+              setRenameValue(item.name);
+            }}>改名</button>
+            <button type="button" className="pilot-button" disabled={working||busy} onClick={()=>{
+              setDevice(item.device_id);
+              setReplaceExisting(item.key_count>0);
+              deviceInputRef.current?.scrollIntoView({behavior:'smooth',block:'center'});
+              deviceInputRef.current?.focus();
+            }}><RotateCw size={14}/>{item.key_count>0?'轮换密钥':'签发密钥'}</button>
+            {item.kind!=='floor'&&<button type="button" className="pilot-button" disabled={working||busy} onClick={()=>void handleTogglePilot(item)}>
+              {item.pilot_bound?'解绑看板':'绑定看板'}
+            </button>}
+            {!item.gateway_online&&!item.pilot_bound&&<button type="button" className="pilot-button pilot-button-danger" disabled={working||busy}
+              onClick={()=>void handleDeleteDevice(item)}><Trash2 size={14}/>移除闲置记录</button>}
+          </div>
+        </li>)}
+      </ul>}
+    </div>
+    <div className="pilot-key-list-wrap">
+      <h3>签发采集密钥</h3>
+      <p className="pilot-hint">为单台插座生成仅限上传（upload_only）的采集密钥，填入树莓派网关即可同步。请仔细核对设备编号，避免误发或覆盖现场运行设备密钥。</p>
+      <form className="pilot-form" onSubmit={async e=>{
+        e.preventDefault();
+        if(working||busy)return;
+        setWorking(true);setError('');
+        try{
+          const res=await api('/collector/bind','POST',{
+            device_id:device.trim(),
+            note:note.trim(),
+            replace_existing:replaceExisting,
+          });
+          setIssued(res);
+          setDevice('');
+          setNote('');
+          setReplaceExisting(false);
+          await loadKeys();
+          onRefresh();
+          notify(res.revoked_previous?`已为 ${res.device_id} 轮换密钥（同时吊销 ${res.revoked_previous} 个旧密钥）`:`已为 ${res.device_id} 生成新采集密钥`);
+        }catch(err){setError(formatApiError(err));}
+        finally{setWorking(false);}
+      }}>
+        <label>插座设备编号<input ref={deviceInputRef} required value={device} onChange={e=>setDevice(e.target.value)}
+          pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}" placeholder="例如 company-pi-01（请勿误填现场运行编号）"
+          autoComplete="off" spellCheck={false}/></label>
+        <label>密钥备注（可选）<input value={note} onChange={e=>setNote(e.target.value)} maxLength={60}
+          placeholder="可选备注，如：公司测试树莓派"/></label>
+        <label className="pilot-check pilot-key-check"><input type="checkbox" checked={replaceExisting}
+          onChange={e=>setReplaceExisting(e.target.checked)}/>同时吊销该设备编号下的旧密钥（轮换）</label>
+        <button className="pilot-button pilot-primary" disabled={working||busy}>生成采集密钥</button>
+      </form>
+      {issued&&<div className="pilot-key-issued">
+        <div className="pilot-form">
+          <label>设备 {issued.device_id} 新密钥（离开页面后隐藏，请立即保存）<input readOnly value={issued.key} onFocus={e=>e.currentTarget.select()} spellCheck={false}/></label>
+          <button type="button" className="pilot-button" onClick={async()=>{try{await navigator.clipboard.writeText(issued.key);notify('已复制采集密钥');}catch{notify('请手动选中复制');}}}><Copy size={15}/>复制密钥</button>
+          <button type="button" className="pilot-button" onClick={()=>downloadCollectorKeyTxt(issued)}><ArrowDownToLine size={15}/>下载密钥存档</button>
+          <button type="button" className="pilot-button" onClick={()=>setIssued(null)}>隐藏</button>
+        </div>
+      </div>}
+    </div>
+    <div className="pilot-key-list-wrap">
+      <h3>已签发采集密钥明细</h3>
       {keysLoading?<p className="pilot-hint">正在读取采集密钥列表…</p>:
       keys.length===0&&!legacyConfigured?<p className="pilot-hint">暂未签发采集密钥。</p>:
       <ul className="pilot-key-list">
@@ -382,6 +555,7 @@ export default function Pilot({api}: {api:Request}) {
   const [editors,setEditors]=useState<string[]>([]);
   const [tick,setTick]=useState(0);
   const [busy,setBusy]=useState(false);
+  const quotaPausedUntil=useRef(0);
   const sample=mode==='demo';
   const role=data?.viewer?.role ?? 'public';
   const isOwner=auth && role==='owner';
@@ -454,7 +628,7 @@ export default function Pilot({api}: {api:Request}) {
     const query=new URLSearchParams({date,...(deviceId?{device:deviceId}:{}),...(cycleId?{cycle:cycleId}:{})});
     async function load(force=false) {
       if(inFlight)return;
-      if(!force && typeof document!=='undefined' && document.hidden)return;
+      if(!force && (typeof document!=='undefined' && document.hidden || Date.now()<quotaPausedUntil.current))return;
       inFlight=true;
       try {
         let full=refreshChartAt===0 || (isToday && Date.now()>=refreshChartAt);
@@ -466,17 +640,19 @@ export default function Pilot({api}: {api:Request}) {
         if(full)refreshChartAt=isToday ? Date.now()+600_000 : Number.POSITIVE_INFINITY;
         lastCycleUpdate=response.last_cycle_update;
         lastFetchedAt=Date.now();
+        quotaPausedUntil.current=0;
         if(alive){
           setData(prior=>full||!prior||prior.binding?.device_id!==response.binding?.device_id ? response : {...prior,...response});
           setError('');
         }
       } catch(e) {
         if(refreshChartAt!==0)refreshChartAt=Date.now()+60_000;
-        if(alive){setData(null);setError((e as Error).message);}
+        if(isQuotaError(e))quotaPausedUntil.current=Date.now()+D1_QUOTA_COOLDOWN_MS;
+        if(alive){setData(null);setError(formatApiError(e));}
       } finally {inFlight=false;}
     }
     const onVisible=()=>{
-      if(typeof document!=='undefined' && !document.hidden && Date.now()-lastFetchedAt>=15_000)void load(true);
+      if(typeof document!=='undefined' && !document.hidden && Date.now()-lastFetchedAt>=15_000 && Date.now()>=quotaPausedUntil.current)void load(true);
     };
     void load(true);
     const interval=setInterval(()=>void load(false),20_000);
@@ -497,7 +673,7 @@ export default function Pilot({api}: {api:Request}) {
   async function action(fn:()=>Promise<void>) {
     if(busy)return;
     setBusy(true);setMessage('');setError('');
-    try { await fn(); } catch(e) { setError((e as Error).message); }
+    try { await fn(); } catch(e) { setError(formatApiError(e)); }
     finally { setBusy(false); }
   }
 
@@ -599,7 +775,7 @@ export default function Pilot({api}: {api:Request}) {
     </div></header>
     <main className="pilot-container pilot-main" aria-busy={loading}>
       {sample&&<p className="pilot-banner">演示模式 · 以下为示例数据</p>}
-      {error&&<p className="pilot-banner pilot-error" role="alert">{error}</p>}
+      {error&&<p className="pilot-banner pilot-error" role="alert"><span>{error}</span><button type="button" className="pilot-button" onClick={()=>setTick(x=>x+1)}>重试</button></p>}
       {message&&<p className="pilot-banner" role="status">{message}</p>}
       {needsLogin&&<section id={section==='management'?'management':undefined} tabIndex={-1} className="pilot-panel pilot-anchor">
         <h2><LockKeyhole size={17}/> 管理登录</h2>
@@ -648,7 +824,7 @@ export default function Pilot({api}: {api:Request}) {
             {bindingEdit&&<button className="pilot-button pilot-edit-cancel" onClick={()=>setBindingEdit(null)}>取消重命名</button>}
           </section>
           <AlertSettingsPanel api={api}/>
-          <CollectorKeyPanel api={api} busy={busy} notify={setMessage} setError={setError}/>
+          <CollectorKeyPanel api={api} busy={busy} notify={setMessage} setError={setError} onRefresh={()=>setTick(x=>x+1)}/>
           <MembersPanel editors={editors} busy={busy} save={next=>void action(async()=>{
             const res=await api('/pilot/members','PUT',{editors:next});setEditors(res.editors);setMessage('协作成员名单已更新');
           })}/>

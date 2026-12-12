@@ -10,11 +10,12 @@ import{demoScopedStats}from'../lib/campus-v21.mjs';
 import './workspace.css';
 import Pilot from './pilot';
 import AdminSignIn, { authStatusPath, type AuthStatus } from './admin-sign-in';
+import { D1_QUOTA_COOLDOWN_MS, formatApiError, isQuotaError } from './quota-guard';
 const fmt=(n:any,d=2)=>n==null||!Number.isFinite(n)?'—':Number(n).toLocaleString('zh-CN',{maximumFractionDigits:d,minimumFractionDigits:d});
 const pct=(n:number,den:number)=>den>0?Math.min(100,n/den*100):0;
 const ago=(n:number)=>dayKey(Date.now()-n*DAY);
 const clock=(t:any)=>t?new Date(t).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'}):'尚无记录';
-async function api(path:string,method='GET',data?:any):Promise<any>{const r=await fetch('/api'+path,{method,headers:data?{'Content-Type':'application/json'}:undefined,body:data?JSON.stringify(data):undefined});const b:any=await r.json();if(!r.ok)throw Error(b.error||'请求失败');return b;}
+async function api(path:string,method='GET',data?:any):Promise<any>{const r=await fetch('/api'+path,{method,headers:data?{'Content-Type':'application/json'}:undefined,body:data?JSON.stringify(data):undefined});const b:any=await r.json();if(!r.ok)throw Error(formatApiError(b.error||'请求失败'));return b;}
 function download(content:string,name:string,type='text/csv;charset=utf-8'){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),500)}
 const NAV=[
  {id:'overview',name:'总览仪表板',en:'OVERVIEW',group:'监测与分析',icon:LayoutDashboard,description:'查看所选范围的用电、费用估算与趋势。'},
@@ -60,20 +61,68 @@ type GatewayCredential = {
   revoked_previous?:number;
 };
 
-function GatewaySetup({enabled,openSetup,busy,run,notify}:{
+type GatewayDeviceItem = {
+  device_id:string;
+  name:string;
+  registered:boolean;
+  registered_name:string|null;
+  kind:'appliance'|'floor'|null;
+  created_at:number|null;
+  floor_number:number|null;
+  pilot_bound:boolean;
+  pilot_name:string|null;
+  key_count:number;
+  key_hints:string[];
+  unkeyed_active:boolean;
+  gateway_online:boolean;
+  collecting:boolean;
+  power:number|null;
+  quality:string|null;
+  state:string;
+  connection:string|null;
+  mode:string|null;
+  pending:number|null;
+  last_reading_at:number|null;
+  last_gateway_at:number|null;
+  last_upload_at:number|null;
+};
+
+type GatewaySummary = {
+  total_devices:number;
+  online_meters:number;
+  collecting_meters:number;
+  registered_devices:number;
+  pilot_bound_devices:number;
+  dedicated_keys:number;
+  legacy_key_configured:boolean;
+};
+
+const GATEWAY_STATES:Record<string,string> = {
+  running:'运行中',
+  standby:'待机',
+  off:'关闭',
+  unknown:'状态未知',
+};
+
+function GatewaySetup({enabled,openSetup,busy,run,notify,onRefresh}:{
   enabled:boolean;
   openSetup:()=>void;
   busy:boolean;
   run:(fn:()=>Promise<void>)=>Promise<void>;
   notify:(message:string)=>void;
+  onRefresh:()=>void;
 }) {
   const [deviceId,setDeviceId]=useState('');
   const [note,setNote]=useState('');
   const [replaceExisting,setReplaceExisting]=useState(false);
   const [credential,setCredential]=useState<GatewayCredential|null>(null);
   const [keys,setKeys]=useState<GatewayKeyItem[]>([]);
+  const [devices,setDevices]=useState<GatewayDeviceItem[]>([]);
+  const [summary,setSummary]=useState<GatewaySummary|null>(null);
   const [legacyConfigured,setLegacyConfigured]=useState(false);
   const [keysAccessible,setKeysAccessible]=useState(false);
+  const [renamingId,setRenamingId]=useState<string|null>(null);
+  const [renameValue,setRenameValue]=useState('');
   const deviceInputRef=useRef<HTMLInputElement>(null);
 
   const loadKeys=useCallback(async()=>{
@@ -84,6 +133,8 @@ function GatewaySetup({enabled,openSetup,busy,run,notify}:{
       if(!r.ok)return;
       const b:any=await r.json();
       setKeys(Array.isArray(b?.keys)?b.keys:[]);
+      setDevices(Array.isArray(b?.devices)?b.devices:[]);
+      setSummary(b?.summary??null);
       setLegacyConfigured(Boolean(b?.legacy_key_configured));
       setKeysAccessible(true);
     }catch{
@@ -135,12 +186,57 @@ function GatewaySetup({enabled,openSetup,busy,run,notify}:{
     });
   }
 
+  function submitRename(e: React.FormEvent, targetId: string) {
+    e.preventDefault();
+    void run(async () => {
+      await api('/collector/devices', 'POST', { device_id: targetId, name: renameValue.trim() });
+      setRenamingId(null);
+      setRenameValue('');
+      await loadKeys();
+      onRefresh();
+      notify(`已更新 ${targetId} 的设备名称`);
+    });
+  }
+
+  function togglePilot(item: GatewayDeviceItem) {
+    if (item.kind === 'floor') return;
+    if (item.pilot_bound && !window.confirm(`确认解绑「${item.name}」（${item.device_id}）的洗衣机看板？历史记录会保留。`)) return;
+    void run(async () => {
+      if (item.pilot_bound) {
+        await api('/pilot/binding', 'DELETE', { device_id: item.device_id });
+        notify(`已解绑 ${item.device_id} 的洗衣机看板`);
+      } else {
+        await api('/pilot/binding', 'PUT', { device_id: item.device_id, name: item.name });
+        notify(`已将 ${item.device_id} 绑定到洗衣机看板`);
+      }
+      await loadKeys();
+      onRefresh();
+    });
+  }
+
+  function removeDevice(item: GatewayDeviceItem) {
+    const keyNote = item.key_count > 0 ? `并吊销其 ${item.key_count} 个专属密钥` : '';
+    if (!window.confirm(`确认移除闲置设备「${item.name}」（${item.device_id}）的台账与在线快照${keyNote}？历史电量记录 readings_v2 会保留。`)) return;
+    void run(async () => {
+      await api('/collector/devices', 'DELETE', { device_id: item.device_id });
+      await loadKeys();
+      onRefresh();
+      notify(`已移除闲置设备记录 ${item.device_id}`);
+    });
+  }
+
   return <div className="form-body gateway-setup">
     <ol className="gateway-steps">
       <li>树莓派连接校园网，USB 无线网卡连接插座热点。</li>
-      <li>输入网关配置里的设备编号，生成采集密钥。</li>
+      <li>在统一台账查看运行电表、设备登记与看板绑定，或输入设备编号签发专属采集密钥。</li>
       <li>在树莓派网关配置向导中启用 Cloudflare 同步，填写本站地址和采集密钥。</li>
     </ol>
+    {enabled&&keysAccessible&&summary&&<div className="gateway-summary-grid">
+      <div><span>在线运行电表</span><strong>{summary.online_meters} <small>台</small></strong><small>采集中 {summary.collecting_meters} 台</small></div>
+      <div><span>已注册 / 发现设备</span><strong>{summary.total_devices} <small>台</small></strong><small>已登记 {summary.registered_devices} 台</small></div>
+      <div><span>看板已绑定</span><strong>{summary.pilot_bound_devices} <small>台</small></strong><small>洗衣机监测展示</small></div>
+      <div><span>专属密钥</span><strong>{summary.dedicated_keys} <small>个</small></strong><small>通用旧密钥：{legacyConfigured?'已启用':'未启用'}</small></div>
+    </div>}
     {enabled?<form className="gateway-form gateway-form-rich" onSubmit={e=>{
       e.preventDefault();
       void run(async()=>{
@@ -154,6 +250,7 @@ function GatewaySetup({enabled,openSetup,busy,run,notify}:{
         setNote('');
         setReplaceExisting(false);
         await loadKeys();
+        onRefresh();
         notify(result.revoked_previous?`已为 ${result.device_id} 轮换密钥（吊销 ${result.revoked_previous} 个旧密钥）`:'设备专用密钥已生成，请复制到树莓派。');
       });
     }}>
@@ -188,7 +285,67 @@ function GatewaySetup({enabled,openSetup,busy,run,notify}:{
       <p>离开此页后密钥将隐藏，请先保存到树莓派。</p>
     </div>}
     {enabled&&keysAccessible&&<div className="gateway-key-list-wrap">
-      <h3>已签发采集密钥</h3>
+      <div className="gateway-list-head">
+        <h3>设备与电表统一台账</h3>
+        <button type="button" className="button" disabled={busy} onClick={()=>void loadKeys()}><RefreshCw size={13}/>刷新台账</button>
+      </div>
+      {devices.length===0?<p className="helper">暂未发现任何设备或运行电表。</p>:
+      <ul className="gateway-key-list">
+        {devices.map(item=><li key={item.device_id} className="gateway-key-item">
+          <div className="gateway-key-meta">
+            <div className="gateway-key-title">
+              <strong>{item.device_id}</strong>
+              {item.name&&item.name!==item.device_id&&<span>{item.name}</span>}
+              {item.collecting
+                ?<span className="tag gateway-tag-online">在线采集中 · {item.power!=null?`${fmt(item.power,1)} W`:'—'}</span>
+                :item.gateway_online
+                ?<span className="tag gateway-tag-online">网关在线</span>
+                :<span className="tag">离线</span>}
+              <span className="tag">
+                {item.kind==='floor'?'楼层总表':item.registered?'已注册插座':'未登记'}
+                {item.floor_number!=null?` · 第 ${item.floor_number} 层`:''}
+              </span>
+              {item.pilot_bound&&<span className="tag">看板已绑定</span>}
+              {item.key_count>0
+                ?<span className="tag">专属密钥 {item.key_count} 个</span>
+                :item.unkeyed_active&&legacyConfigured
+                ?<span className="tag amber">无专属密钥（可能使用通用旧密钥）</span>
+                :<span className="tag">无专属密钥</span>}
+            </div>
+            <div className="gateway-key-details">
+              <span>显示名称：{item.name}</span>
+              <span>状态：{GATEWAY_STATES[item.state]??item.state}</span>
+              {item.mode&&<span>联网：{item.mode==='pi-hotspot'?'方案1·热点':item.mode==='socket-wifi'?'方案2·插座WiFi':item.mode}</span>}
+              {!item.mode&&item.connection&&<span>连接：{item.connection}</span>}
+              {item.pending!=null&&<span>待补传：{item.pending} 条</span>}
+              <span>最近上报：{item.last_upload_at?clock(item.last_upload_at):'尚无上传'}</span>
+            </div>
+            {renamingId===item.device_id&&<form className="gateway-rename-form" onSubmit={e=>submitRename(e,item.device_id)}>
+              <input required maxLength={32} value={renameValue} onChange={e=>setRenameValue(e.target.value)} aria-label="设备名称"/>
+              <button className="button primary" disabled={busy}>保存名称</button>
+              <button type="button" className="button" onClick={()=>{setRenamingId(null);setRenameValue('');}}>取消</button>
+            </form>}
+          </div>
+          <div className="button-row">
+            <button type="button" className="button" disabled={busy} onClick={()=>{setRenamingId(item.device_id);setRenameValue(item.name);}}>改名</button>
+            <button type="button" className="button" disabled={busy} onClick={()=>{
+              setDeviceId(item.device_id);
+              setReplaceExisting(item.key_count>0);
+              deviceInputRef.current?.scrollIntoView({behavior:'smooth',block:'center'});
+              deviceInputRef.current?.focus();
+            }}><RotateCw size={13}/>{item.key_count>0?'轮换密钥':'签发密钥'}</button>
+            {item.kind!=='floor'&&<button type="button" className="button" disabled={busy} onClick={()=>togglePilot(item)}>
+              {item.pilot_bound?'解绑看板':'绑定看板'}
+            </button>}
+            {!item.gateway_online&&!item.pilot_bound&&<button type="button" className="button gateway-danger" disabled={busy} onClick={()=>removeDevice(item)}>
+              <Trash2 size={13}/>移除闲置记录
+            </button>}
+          </div>
+        </li>)}
+      </ul>}
+    </div>}
+    {enabled&&keysAccessible&&<div className="gateway-key-list-wrap">
+      <h3>已签发采集密钥明细</h3>
       {keys.length===0&&!legacyConfigured?<p className="helper">暂未签发采集密钥。</p>:
       <ul className="gateway-key-list">
         {keys.map(item=><li key={item.id} className="gateway-key-item">
@@ -243,6 +400,7 @@ function GatewaySetup({enabled,openSetup,busy,run,notify}:{
 function App(){
  const[tab,setTab]=useState(()=>visibleNav.some(n=>n.id===location.hash.slice(1))?location.hash.slice(1):isAdminView?'data':'overview'),[mode,setMode]=useState<'demo'|'real'>(()=>isAdminView||localStorage.getItem('gml-mode')==='real'?'real':'demo'),[from,setFrom]=useState(ago(6)),[to,setTo]=useState(ago(0)),[preset,setPreset]=useState('7'),[cfg,setCfg]=useState<any>(CONFIG),[draft,setDraft]=useState<any>(CONFIG),[server,setServer]=useState<any>(null),[catalog,setCatalog]=useState<any[]>([]),[learn,setLearn]=useState<any>({captures:[]}),[realLive,setRealLive]=useState<any>({devices:[],recent:[]}),[auth,setAuth]=useState(false),[login,setLogin]=useState(false),[authStatus,setAuthStatus]=useState<AuthStatus|null>(null),[error,setError]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false),[tick,setTick]=useState(0),[now,setNow]=useState(Date.now()),[name,setName]=useState(''),[rated,setRated]=useState(''),[selected,setSelected]=useState(''),[state,setState]=useState('running'),[highOnly,setHighOnly]=useState(false),[showMenu,setShowMenu]=useState(false),[importState,setImportState]=useState('unknown'),[importAppliance,setImportAppliance]=useState(''),[scope,setScope]=useState<{floor:string;level:'appliance'|'floor'}>({floor:'',level:'appliance'});
  const demo=useMemo(()=>demoData(Date.now(),31),[]),demoStats=useMemo<any>(()=>{try{return analyseRows(demo.rows,demo.appliances,from,to,cfg)}catch(e){return{daily:[],appliances:[],kwh:0,covered_seconds:0,error:(e as Error).message}}},[demo,from,to,cfg]);
+ const quotaPausedUntil=useRef(0);
  const fullDemo=useMemo(()=>analyseRows(demo.rows,demo.appliances,ago(30),ago(0),cfg),[demo,cfg]);
  const campus=useCampus({mode,auth,tick,scope,api,base:fullDemo,refreshRoot:()=>setTick(x=>x+1),tab}),scopedDemo=useMemo(()=>demoScopedStats(demoStats,campus.roster,scope),[demoStats,campus.roster,scope]);
  const stats=mode==='demo'?scopedDemo:server||{daily:[],appliances:[],locations:[],kwh:0,reference_kwh:0,covered_seconds:0,peak:0,records:0,gaps:0,resets:0},appliances=mode==='demo'?demo.appliances:catalog,observed=[...(stats.appliances||[])].sort((a:any,b:any)=>b.kwh-a.kwh),list=observed.filter((a:any)=>!highOnly||Math.max(a.rated_power||0,a.peak)>=cfg.threshold),insights=recommendations({...stats,appliances:scope.level==='floor'?(stats.locations||[]).map((r:any)=>({...r,name:r.name,covered_seconds:r.seconds,high_seconds:0,unknown_seconds:0,standby_kwh:0,peak:0})):stats.appliances},cfg);
@@ -254,7 +412,7 @@ function App(){
  useEffect(()=>{api(authStatusPath()).then(b=>{setAuth(b.authenticated);setAuthStatus(b)}).catch(()=>setError('暂时无法连接网站后端'));const t=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(t)},[]);
  useEffect(()=>{localStorage.setItem('gml-mode',mode)},[mode]);
  useEffect(()=>{if(!message)return;const t=setTimeout(()=>setMessage(''),6500);return()=>clearTimeout(t)},[message]);
- useEffect(()=>{if(!auth)return;Promise.all([api('/config'),api('/appliances')]).then(([c,a])=>{setCfg(c);setDraft(c);setCatalog(a)}).catch(e=>setError(e.message))},[auth,tick]);
+ useEffect(()=>{if(!auth)return;Promise.all([api('/config'),api('/appliances')]).then(([c,a])=>{setCfg(c);setDraft(c);setCatalog(a)}).catch(e=>setError(formatApiError(e)))},[auth,tick]);
  const needsAnalytics=['overview','devices','insights','data'].includes(tab);
  const needsLive=['overview','monitor','learning','data'].includes(tab);
  const needsLearning=['monitor','learning'].includes(tab);
@@ -262,10 +420,10 @@ function App(){
   if(mode!=='real'||!auth||!needsAnalytics){if(mode!=='real'||!auth)setServer(null);return;}
   let alive=true,inFlight=false;
   const loadAnalytics=async(force=false)=>{
-   if(inFlight||(!force&&typeof document!=='undefined'&&document.hidden))return;
+   if(inFlight||(!force&&((typeof document!=='undefined'&&document.hidden)||Date.now()<quotaPausedUntil.current)))return;
    inFlight=true;
-   try{const s=await api(`/analytics?from=${from}&to=${to}&${scopeQuery}`);if(alive){setServer(s);setError('');}}
-   catch(e){if(alive){setServer(null);setError((e as Error).message);}}
+   try{const s=await api(`/analytics?from=${from}&to=${to}&${scopeQuery}`);quotaPausedUntil.current=0;if(alive){setServer(s);setError('');}}
+   catch(e){if(isQuotaError(e))quotaPausedUntil.current=Date.now()+D1_QUOTA_COOLDOWN_MS;if(alive){setServer(null);setError(formatApiError(e));}}
    finally{inFlight=false;}
   };
   void loadAnalytics(true);
@@ -276,17 +434,18 @@ function App(){
   if(mode!=='real'||!auth||!needsLive){if(mode!=='real'||!auth){setRealLive({devices:[],recent:[]});setLearn({captures:[]});}return;}
   let alive=true,inFlight=false,lastFetchedAt=0;
   const loadLive=async(force=false)=>{
-   if(inFlight||(!force&&typeof document!=='undefined'&&document.hidden))return;
+   if(inFlight||(!force&&((typeof document!=='undefined'&&document.hidden)||Date.now()<quotaPausedUntil.current)))return;
    inFlight=true;
    try{
     const[l,learning]=await Promise.all([api('/live?'+scopeQuery),needsLearning?api('/learning'):Promise.resolve(null)]);
     lastFetchedAt=Date.now();
+    quotaPausedUntil.current=0;
     if(alive){setRealLive(l);if(learning)setLearn(learning);setError('');}
-   }catch(e){if(alive)setError((e as Error).message);}
+   }catch(e){if(isQuotaError(e))quotaPausedUntil.current=Date.now()+D1_QUOTA_COOLDOWN_MS;if(alive)setError(formatApiError(e));}
    finally{inFlight=false;}
   };
   const onVisible=()=>{
-   if(typeof document!=='undefined'&&!document.hidden&&Date.now()-lastFetchedAt>=5_000)void loadLive(true);
+   if(typeof document!=='undefined'&&!document.hidden&&Date.now()-lastFetchedAt>=5_000&&Date.now()>=quotaPausedUntil.current)void loadLive(true);
   };
   void loadLive(true);
   const timer=setInterval(()=>void loadLive(false),learn.job?.status==='capturing'?3_000:20_000);
@@ -344,9 +503,9 @@ function App(){
    <li><Monitor size={22}/><strong>绿电实验室</strong><small>从后端读取并展示</small></li>
  </ol>
  <div className="two-columns">
-   <Panel title="树莓派接入" caption="每个设备使用自己的上传密钥">
+   <Panel title="设备、运行电表与采集密钥统一管理" caption="查看所有运行电表、已登记设备、看板绑定与上传密钥">
      <GatewaySetup key={auth&&mode==='real'?'authorized':'preview'} enabled={auth&&mode==='real'}
-       openSetup={()=>auth?setMode('real'):setLogin(true)} busy={busy} run={run} notify={setMessage}/>
+       openSetup={()=>auth?setMode('real'):setLogin(true)} busy={busy} run={run} notify={setMessage} onRefresh={()=>setTick(x=>x+1)}/>
    </Panel>
    <Panel title="导入历史记录" caption="支持计量读数，也支持明确标记的参考瓦数"><div className="form-body"><div className="form-pair"><label>无标签记录归属<select value={importAppliance} onChange={e=>setImportAppliance(e.target.value)}><option value="">不指定 / 未标记</option>{appliances.filter((a:any)=>a.id!=='unknown').map((a:any)=><option value={a.id} key={a.id}>{a.name}</option>)}</select></label><label>无状态记录标注<select value={importState} onChange={e=>setImportState(e.target.value)}><option value="unknown">未知</option><option value="running">运行</option><option value="off">关闭</option><option value="standby">待机</option></select></label></div><label className="upload-zone"><Upload size={26}/><strong>选择功率记录 CSV</strong><span>最大 4 MB · 时间需含时区 · 重复记录自动忽略</span><input type="file" accept=".csv" onChange={e=>{if(e.target.files?.[0])void importCSV(e.target.files[0]);e.target.value=''}}/></label><button className="text-button" onClick={()=>download('device_id,timestamp,session_id,power_w,estimated_power_w,energy_kwh,quality,appliance_id,state,state_source\r\n','用电记录模板.csv')}><Download size={15}/>下载空白模板</button><p className="helper">未标定数据填写 estimated_power_w，quality 填 reference，energy_kwh 留空；不能将参考功率当作累计计量电量。</p></div></Panel>
  </div>

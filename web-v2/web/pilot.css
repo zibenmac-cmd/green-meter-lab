@@ -78,7 +78,7 @@
 .pilot-chart text{fill:#456154;font-size:12px}
 .pilot-empty{display:grid;justify-items:center;place-content:center;gap:10px;min-height:155px;color:#587165;font-size:14px;background:#f6f9f5;border-radius:9px}
 .pilot-banner{margin:0;border-left:3px solid #bd8948;border-radius:4px;background:#f5ecda;color:#644b24;padding:9px 12px;font-size:14px}
-.pilot-error{border-left-color:#a84c38;background:#f9eae6;color:#7e392c}
+.pilot-error{border-left-color:#a84c38;background:#f9eae6;color:#7e392c;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .pilot-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px 18px;margin:13px 0;color:#244536}
 .pilot-metrics dt{color:#557165;font-size:12px}
 .pilot-metrics dd{margin:3px 0 0;font-size:15px;font-weight:680;overflow-wrap:anywhere}
@@ -161,6 +161,14 @@
 .pilot-key-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#eef3ec;color:#425f52;font-size:12px;font-weight:600}
 .pilot-key-badge-bound{background:#e4efe7;color:#1d5943}
 .pilot-key-badge-online{background:#dcf2e3;color:#17653e}
+.pilot-key-badge-warn{background:#faebd0;color:#825019}
+.pilot-inventory-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:12px 0 4px}
+.pilot-inventory-summary>div{padding:11px 13px;border:1px solid #dce5d9;border-radius:10px;background:#f7faf5;display:grid;gap:3px}
+.pilot-inventory-summary span{color:#557165;font-size:12px}
+.pilot-inventory-summary strong{color:#173e31;font-size:21px;font-weight:750;font-variant-numeric:tabular-nums}
+.pilot-inventory-summary strong small{font-size:12px;font-weight:600;color:#4e655b}
+.pilot-inventory-summary>div>small{color:#557165;font-size:11px}
+.pilot-rename-form{margin-top:8px}
 .pilot-key-details{display:flex;flex-wrap:wrap;gap:6px 14px;color:#4e655b;font-size:12px;line-height:1.5}
 .pilot-key-details code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;color:#1c4738;background:#eef3ec;padding:1px 5px;border-radius:4px}
 .pilot-button-danger{color:#8c3322;border-color:#e1c3bc}

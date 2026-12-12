@@ -1,11 +1,17 @@
 import { dateRange, dayKey, DAY } from '../lib/energy-v2.mjs';
-import { collectorDevice } from './collector';
+import {
+  bindPilot,
+  collectorDevice,
+  readBindings,
+  registerPilotCacheInvalidator,
+  unbindPilot,
+  type PilotBinding,
+} from './collector';
+
+export { bindPilot, readBindings, unbindPilot, type PilotBinding };
 
 const MAX_GAP = 60_000;
 const MIN_TIME = 1577808000000;
-const BINDING = 'washer_pilot';
-const BINDINGS = 'washer_pilots';
-const MAX_BINDINGS = 20;
 const states = ['off', 'standby', 'running', 'unknown'];
 const connections = ['not_connected', 'receiving', 'offline', 'quality_hold', 'collection_paused'];
 const programs = ['quick', 'standard', 'other'];
@@ -16,7 +22,6 @@ const endings = {
   cycle_interrupted: 'interrupted',
 } as const;
 
-export type PilotBinding = { device_id: string; name: string; bound_at: number };
 export type PilotViewer = { role: 'public' | 'editor' | 'owner'; email: string | null };
 export type PilotDeviceSummary = {
   device_id: string;
@@ -42,21 +47,41 @@ type Status = {
   pending: number; mode: string; relay: string; reported_at: number; received_at: number;
 };
 
-const PILOT_CACHE_TTL = 15_000;
-const PILOT_CACHE_MAX = 32;
+const PILOT_CACHE_TODAY_TTL = 30_000;
+const PILOT_CACHE_PAST_TTL = 300_000;
+const PILOT_CACHE_MAX = 64;
 type PilotCacheEntry = { expires: number; stats: any; chart: any; list: any[]; cycle: any };
 const pilotCache = new Map<string, PilotCacheEntry>();
+const dbIds = new WeakMap<D1Database, number>();
+let nextDbId = 1;
 
-export function clearPilotCache(device?: string) {
-  if (!device) {
+function dbKey(db: D1Database): number {
+  let id = dbIds.get(db);
+  if (!id) {
+    id = nextDbId++;
+    dbIds.set(db, id);
+  }
+  return id;
+}
+
+export function clearPilotCache(device?: string, db?: D1Database) {
+  if (!device && !db) {
     pilotCache.clear();
     return;
   }
-  const prefix = `${device}|`;
+  const dbPrefix = db ? `${dbKey(db)}|` : '';
   for (const key of pilotCache.keys()) {
-    if (key.startsWith(prefix)) pilotCache.delete(key);
+    if (db && !key.startsWith(dbPrefix)) continue;
+    if (device) {
+      const firstSep = key.indexOf('|');
+      const rest = firstSep >= 0 ? key.slice(firstSep + 1) : key;
+      if (!rest.startsWith(`${device}|`)) continue;
+    }
+    pilotCache.delete(key);
   }
 }
+
+registerPilotCacheInvalidator(clearPilotCache);
 
 function validateTime(value: unknown, max: number): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < MIN_TIME || value > max) {
@@ -68,74 +93,6 @@ function validateTime(value: unknown, max: number): number {
 function identifier(value: unknown): string {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(value)) throw Error('洗程编号无效');
   return value;
-}
-
-async function readLegacyBinding(db: D1Database): Promise<PilotBinding | null> {
-  const row = await db.prepare('SELECT value FROM settings_v2 WHERE id=?').bind(BINDING).first<{value: string}>();
-  return row ? JSON.parse(row.value) : null;
-}
-
-async function bindingSnapshot(db: D1Database) {
-  const row = await db.prepare('SELECT value FROM settings_v2 WHERE id=?').bind(BINDINGS).first<{value: string}>();
-  if (row) {
-    try {
-      const parsed = JSON.parse(row.value);
-      if (Array.isArray(parsed)) return { list: parsed as PilotBinding[], previous: row.value };
-    } catch {
-      // fall through to legacy
-    }
-  }
-  const legacy = await readLegacyBinding(db);
-  return { list: legacy ? [legacy] : [], previous: row?.value ?? null };
-}
-
-export async function readBindings(db: D1Database): Promise<PilotBinding[]> {
-  return (await bindingSnapshot(db)).list;
-}
-
-async function persistBindings(db: D1Database, list: PilotBinding[], previous: string | null) {
-  // The batch updates both representations together. A concurrent editor must reload.
-  const [write] = await db.batch([
-    db.prepare(`INSERT INTO settings_v2(id,value) VALUES(?,?)
-      ON CONFLICT(id) DO UPDATE SET value=excluded.value WHERE settings_v2.value IS ?`)
-      .bind(BINDINGS, JSON.stringify(list), previous),
-    list.length
-      ? db.prepare(`INSERT INTO settings_v2(id,value)
-          SELECT ?,json_extract(value,'$[0]') FROM settings_v2 WHERE id=? AND changes()>0
-          ON CONFLICT(id) DO UPDATE SET value=excluded.value`).bind(BINDING, BINDINGS)
-      : db.prepare('DELETE FROM settings_v2 WHERE id=? AND changes()>0').bind(BINDING),
-  ]);
-  if (!write.meta.changes) throw Error('洗衣机绑定已被更新，请刷新后重试');
-}
-
-export async function bindPilot(db: D1Database, data: any) {
-  const device = collectorDevice(data.device_id);
-  const name = typeof data.name === 'string' ? data.name.trim() : '';
-  if (!name || name.length > 32) throw Error('请填写 1–32 个字符的洗衣机名称');
-  const entry = await db.prepare('SELECT kind FROM devices_v21 WHERE id=?').bind(device).first<{kind: string}>();
-  if (entry?.kind === 'floor') throw Error('请绑定单台洗衣机的插座编号');
-  const { list: current, previous } = await bindingSnapshot(db);
-  const idx = current.findIndex(b => b.device_id === device);
-  if (idx === -1 && current.length >= MAX_BINDINGS) throw Error(`最多绑定 ${MAX_BINDINGS} 台洗衣机`);
-  const binding: PilotBinding = {
-    device_id: device,
-    name,
-    bound_at: idx >= 0 ? current[idx].bound_at : Date.now(),
-  };
-  const next = idx >= 0 ? current.map((b, i) => (i === idx ? binding : b)) : [...current, binding];
-  await persistBindings(db, next, previous);
-  clearPilotCache(device);
-  return { ...binding, bindings: next };
-}
-
-export async function unbindPilot(db: D1Database, deviceId: unknown) {
-  const device = collectorDevice(deviceId);
-  const { list: current, previous } = await bindingSnapshot(db);
-  const next = current.filter(b => b.device_id !== device);
-  if (next.length === current.length) throw Error('未找到该洗衣机绑定');
-  await persistBindings(db, next, previous);
-  clearPilotCache(device);
-  return { bindings: next };
 }
 
 export function resolvePilotState(
@@ -200,7 +157,7 @@ export async function syncPilot(db: D1Database, device: string, data: any) {
     WHERE excluded.reported_at>pilot_gateway_status.reported_at
   `).bind(device, reported, now, JSON.stringify(status)));
   await db.batch(statements);
-  clearPilotCache(device);
+  if (events.length > 0) clearPilotCache(device, db);
   return { accepted: events.length };
 }
 
@@ -350,7 +307,7 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
   };
   if(query.get('live')==='1') return summary;
   if(since) identifier(since);
-  const cacheKey = `${device}|${date}|${since || ''}|${row?.cycle_update || ''}|${isManager ? 'mgr' : 'pub'}`;
+  const cacheKey = `${dbKey(db)}|${device}|${date}|${since || ''}|${row?.cycle_update || ''}|${isManager ? 'mgr' : 'pub'}`;
   const cached = pilotCache.get(cacheKey);
   if (cached && cached.expires > now) {
     return {...summary, stats: cached.stats, chart: cached.chart, list: cached.list, cycle: cached.cycle};
@@ -392,7 +349,8 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
     const oldest = pilotCache.keys().next().value;
     if (oldest !== undefined) pilotCache.delete(oldest);
   }
-  pilotCache.set(cacheKey, { expires: now + PILOT_CACHE_TTL, stats, chart, list, cycle: detail });
+  const ttl = date < dayKey(now) ? PILOT_CACHE_PAST_TTL : PILOT_CACHE_TODAY_TTL;
+  pilotCache.set(cacheKey, { expires: now + ttl, stats, chart, list, cycle: detail });
   return {...summary, stats, chart, list, cycle:detail};
 }
 
@@ -409,7 +367,7 @@ export async function editCycle(db: D1Database, data: any, actorEmail: string | 
     const id = crypto.randomUUID();
     await db.prepare("INSERT INTO pilot_wash_cycles(device_id,id,started_at,ended_at,outcome,event_at,source,updated_by) VALUES(?,?,?,?,'complete',?,'manual',?)")
       .bind(device,id,start,end,now,actorEmail).run();
-    clearPilotCache(device);
+    clearPilotCache(device, db);
     return { id };
   }
   const id = identifier(data.cycle_id);
@@ -431,6 +389,6 @@ export async function editCycle(db: D1Database, data: any, actorEmail: string | 
         .bind(device,id,time,data.phase,actorEmail,device,id,device,id,time).run();
     }
   } else throw Error('未知洗程操作');
-  clearPilotCache(device);
+  clearPilotCache(device, db);
   return {id};
 }

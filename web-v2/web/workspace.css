@@ -83,6 +83,16 @@ th{font-size:12px;color:#7b8c73;background:#f7f9f3}td{font-size:13px;color:#435e
 .gateway-tag-online { background: #dcf2e3; color: #17653e; }
 .gateway-danger { color: #8c3322; border-color: #e1c3bc; }
 .gateway-danger:hover { background: #f9eae6; }
+.gateway-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 9px; margin-bottom: 14px; }
+.gateway-summary-grid > div { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #f7faf5; display: grid; gap: 2px; }
+.gateway-summary-grid span { font-size: 11px; color: #617462; }
+.gateway-summary-grid strong { font-size: 19px; color: #244f3e; font-weight: 700; font-variant-numeric: tabular-nums; }
+.gateway-summary-grid strong small { font-size: 11px; font-weight: 600; color: #617462; }
+.gateway-summary-grid > div > small { font-size: 11px; color: #617462; }
+.gateway-list-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.gateway-list-head h3 { margin: 0; }
+.gateway-rename-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.gateway-rename-form input { max-width: 220px; }
 
 @media (max-width: 760px) {
   .gateway-key-item { flex-direction: column; align-items: flex-start; }
