@@ -54,3 +54,6 @@ __pycache__/
 .worker-build/
 dist/
 .wrangler/
+
+# Local simulator credentials
+*.keys.local.json

@@ -1,3 +1,4 @@
+import { MeterSource } from './meter-source';
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { Activity, ArrowDownToLine, ArrowRight, Clock3, Cloud, Copy, KeyRound, LockKeyhole, Menu, Plug, QrCode, RotateCw, Trash2, Users, WashingMachine, Zap } from 'lucide-react';
 import { dayKey, ZONE } from '../lib/energy-v2.mjs';
@@ -8,11 +9,11 @@ import { D1_QUOTA_COOLDOWN_MS, formatApiError, isQuotaError } from './quota-guar
 import './pilot.css';
 
 type Request = (path: string, method?: string, data?: unknown) => Promise<any>;
-type Point = { first: number; last: number; power: number; quality: string; segment: number };
+type Point = { simulated?: boolean; first: number; last: number; power: number; quality: string; segment: number };
 type ChartData = { points: Point[]; truncated: boolean };
-type Energy = { kwh: number | null; covered_seconds: number; missing_seconds: number; reference: boolean; estimated: boolean };
+type Energy = { simulation?: string; kwh: number | null; covered_seconds: number; missing_seconds: number; reference: boolean; estimated: boolean };
 type Binding = { name: string; device_id: string; bound_at?: number };
-type Device = Binding & { gateway_online: boolean | null; collecting: boolean; state: string; offline?: boolean;
+type Device = Binding & { data_source?:string; gateway_online: boolean | null; collecting: boolean; state: string; offline?: boolean;
   state_at: number | null; active_cycle_started_at: number | null; power: number | null; quality: string | null };
 
 type Cycle = {
@@ -21,6 +22,7 @@ type Cycle = {
 type Detail = Cycle & { energy: Energy; chart: ChartData; marks: {timestamp: number; phase: string; updated_by?: string | null}[] };
 type Viewer = { role: 'public' | 'editor' | 'owner'; email: string | null };
 type Report = {
+  data_source?: string;
   binding: Binding | null; date: string; now: number; viewer?: Viewer; devices?: Device[];
   active_cycle_started_at?: number | null; state_source?: string; offline?: boolean;
   live?: {timestamp: number; power: number; quality: string; session_id: string} | null;
@@ -45,7 +47,7 @@ const stamp = (value: number | null | undefined) => value == null ? '暂无' : n
 const localInput = (value: number) => new Date(value + ZONE).toISOString().slice(0,19);
 const fromInput = (value: string) => Date.parse(value + '+08:00');
 const runtime = (value: number) => value < 60 ? `${Math.round(value)} 秒` : value < 3600 ? `${Math.round(value/60)} 分钟` : `${number(value/3600,1)} 小时`;
-const precision = (energy?: Energy) => energy?.reference ? '含参考数据' : energy?.estimated ? '按有功功率估算' : '累计电量读数差';
+const precision = (energy?: Energy) => energy?.simulation==='only' ? '模拟用电量' : energy?.simulation==='mixed' ? '含模拟数据' : energy?.reference ? '含参考数据' : energy?.estimated ? '按有功功率估算' : '累计电量读数差';
 
 function demo(date: string): Report {
   const midnight = Date.parse(date+'T00:00:00+08:00');
@@ -92,18 +94,18 @@ function PowerChart({chart, start, end, marks=[], onPickTime}: {
       <text x={left} y={16}>W</text>
       {points.map((p,i)=>{
         const previous = points[i-1];
-        const color = p.quality==='reference' ? '#9c611d' : '#267258';
+        const color = p.simulated ? '#793daf' : p.quality==='reference' ? '#9c611d' : '#267258';
         const x1=x(p.first), x2=x(p.last);
         return <g key={`${p.first}-${p.segment}`}>
           {previous?.segment===p.segment&&<line x1={x(previous.last)} y1={y(previous.power)} x2={x1} y2={y(p.power)} stroke={color} strokeWidth="2"/>}
           {x2-x1<1 ? <circle cx={x1} cy={y(p.power)} r="2" fill={color}/> : <line x1={x1} y1={y(p.power)} x2={x2} y2={y(p.power)} stroke={color} strokeWidth="2"/>}
-          <title>{stamp(p.first)} · {number(p.power,1)} W{p.quality==='reference'?' · 参考':''}</title>
+          <title>{stamp(p.first)} · {number(p.power,1)} W{p.simulated?' · 模拟':p.quality==='reference'?' · 参考':''}</title>
         </g>;
       })}
       {marks.map(mark=><line key={mark.timestamp} x1={x(mark.timestamp)} x2={x(mark.timestamp)} y1={top} y2={bottom} stroke="#b27333" strokeDasharray="4 5"><title>{phases[mark.phase]} · {time(mark.timestamp)}{mark.updated_by?` · ${mark.updated_by}`:''}</title></line>)}
       {[0,0.25,0.5,0.75,1].map((part,i)=><text key={part} x={x(start+part*(end-start))} y={224} textAnchor={i===0?'start':i===4?'end':'middle'}>{time(start+part*(end-start))}</text>)}
     </svg>
-    <p className="pilot-hint">绿线为有效功率，橙线为参考功率。缺失时段以断线呈现。{onPickTime&&'点击曲线任意位置可自动填入阶段标注时间。'}{chart.truncated&&'此时段图表仅显示前 1,600 个点。'}</p>
+    <p className="pilot-hint">{points.some(p=>p.simulated)&&'紫线为模拟功率。'}绿线为标定功率，橙线为参考功率。断线表示缺失。{onPickTime&&'点击曲线任意位置可自动填入阶段标注时间。'}{chart.truncated&&'此时段图表仅显示前 1,600 个点。'}</p>
   </>;
 }
 
@@ -214,6 +216,7 @@ type UnifiedDeviceItem = {
   gateway_online: boolean;
   collecting: boolean;
   power: number | null;
+  data_source?: string;
   quality: string | null;
   state: string;
   connection: string | null;
@@ -293,7 +296,7 @@ function CollectorKeyPanel({api, busy, notify, setError, onRefresh}: {
   async function handleRevoke(item: CollectorKeyItem) {
     if(working||busy)return;
     const risk=(item.gateway_online||item.pilot_bound)
-      ? `警告：设备「${item.device_id}」${item.gateway_online?'当前正在在线上传':'已绑定洗衣机看板'}，吊销该密钥（${item.key_hint}）将立即导致对应树莓派停止上传数据！确认吊销？`
+      ? `警告：设备「${item.device_id}」${item.gateway_online?'当前正在在线上传':'已绑定洗衣机看板'}，吊销该密钥（${item.key_hint}）将立即导致对应设备停止上传数据！确认吊销？`
       : `确认吊销设备「${item.device_id}」的采集密钥（${item.key_hint}）？吊销后无法恢复。`;
     if(!window.confirm(risk))return;
     setWorking(true);setError('');
@@ -307,7 +310,7 @@ function CollectorKeyPanel({api, busy, notify, setError, onRefresh}: {
 
   async function handleRevokeLegacy() {
     if(working||busy)return;
-    if(!window.confirm('确认吊销旧版通用采集密钥？使用该通用密钥的树莓派将立即停止上传数据。'))return;
+    if(!window.confirm('确认吊销旧版通用采集密钥？使用该通用密钥的设备将立即停止上传数据。'))return;
     setWorking(true);setError('');
     try{
       await api('/collector/keys','DELETE',{legacy:true});
@@ -368,7 +371,7 @@ function CollectorKeyPanel({api, busy, notify, setError, onRefresh}: {
     <div className="pilot-panel-head">
       <div>
         <h2><KeyRound size={19}/> 设备、运行电表与采集密钥统一管理</h2>
-        <p className="pilot-hint">集中查看所有运行中电表、已登记设备、洗衣机看板绑定与树莓派上传密钥。</p>
+        <p className="pilot-hint">集中查看所有运行中电表、已登记设备、洗衣机看板绑定与设备上传密钥。</p>
       </div>
       <button type="button" className="pilot-button" disabled={working||busy} onClick={()=>void loadKeys()}><RotateCw size={14}/>刷新台账</button>
     </div>
@@ -387,6 +390,7 @@ function CollectorKeyPanel({api, busy, notify, setError, onRefresh}: {
           <div className="pilot-key-meta">
             <div className="pilot-key-title">
               <strong>{item.device_id}</strong>
+              <MeterSource source={item.data_source}/>
               {item.name&&item.name!==item.device_id&&<span className="pilot-key-name">{item.name}</span>}
               {item.collecting
                 ?<span className="pilot-key-badge pilot-key-badge-online">在线采集中 · {item.power!=null?`${number(item.power,1)} W`:'—'}</span>
@@ -440,7 +444,7 @@ function CollectorKeyPanel({api, busy, notify, setError, onRefresh}: {
     </div>
     <div className="pilot-key-list-wrap">
       <h3>签发采集密钥</h3>
-      <p className="pilot-hint">为单台插座生成仅限上传（upload_only）的采集密钥，填入树莓派网关即可同步。请仔细核对设备编号，避免误发或覆盖现场运行设备密钥。</p>
+      <p className="pilot-hint">为单台插座生成仅限上传（upload_only）的采集密钥，虚拟电表请单独使用 gml-sim- 开头的测试编号。请仔细核对设备编号，避免误发或覆盖现场运行设备密钥。</p>
       <form className="pilot-form" onSubmit={async e=>{
         e.preventDefault();
         if(working||busy)return;
@@ -705,13 +709,16 @@ export default function Pilot({api}: {api:Request}) {
     const timer=setInterval(update,15_000);
     return()=>clearInterval(timer);
   },[current,binding?.device_id,observedAt,report?.active_cycle_started_at,report?.state_source]);
+  const source=sample?'demo':report?.data_source;
+  const simulated=source==='simulator'||sample;
+  const gatewayName=simulated?'模拟器':source==='meter'?'采集网关':'网关';
   const cloud=report?.gateway_online==null?'未知':report.gateway_online?'在线':'离线';
   const relay=report?.relay==='on'?'供电中':report?.relay==='off'?'已断电':'未知';
   const collected=diagnostic?.collected_at??report?.live?.timestamp;
   const uploaded=diagnostic?.uploaded_at??report?.last_cloud_reading_at;
   const connected = report?.collecting ? '读数正常' : collected ? '读数中断' : '等待读数';
   const currentPhase=report?.state==='running'&&cycle?.outcome==='active'?cycle.marks.at(-1):null;
-  const sidebarStatus=sample?'正在查看演示':report?.gateway_online==null?'树莓派状态未知':'树莓派'+cloud;
+  const sidebarStatus=sample?'正在查看演示':gatewayName+cloud;
 
   function selectDevice(next: string, clear = true) {
     const url=new URL(location.href);
@@ -781,15 +788,15 @@ export default function Pilot({api}: {api:Request}) {
         <h2><LockKeyhole size={17}/> 管理登录</h2>
         <AdminSignIn api={api} status={authStatus} layout="pilot" onSuccess={()=>{setAuth(true);setLogin(false);}}/>
       </section>}
-      <div className="pilot-page-title pilot-anchor" id={manage?'management':'overview'} tabIndex={-1}><div><h1>{manage?'监测管理':'洗衣机监测'}</h1><p>{binding?`${binding.name} · ${binding.device_id}`:'洗衣机用电试点'}{auth&&data?.viewer?.email?` · ${isOwner?'主管理员':'协作成员'}（${data.viewer.email}）`:!sample?' · 公开只读监测':''}</p></div></div>
+      <div className="pilot-page-title pilot-anchor" id={manage?'management':'overview'} tabIndex={-1}><div><div className="pilot-title-line"><h1>{manage?'监测管理':'洗衣机监测'}</h1>{binding&&<MeterSource source={source}/>}</div><p>{binding?(binding.name===binding.device_id?binding.name:`${binding.name} · ${binding.device_id}`):'洗衣机用电试点'}{auth&&data?.viewer?.email?` · ${isOwner?'主管理员':'协作成员'}（${data.viewer.email}）`:!sample?' · 公开只读监测':''}</p></div></div>
       {(devices.length>1||(!binding&&devices.length>0))&&<section className="pilot-device-group" aria-label="多台洗衣机状态">
         <h2>全部洗衣机</h2>
         <div className="pilot-device-wall">{devices.map(device=>{
           const card=availability(device.state,device.offline?false:device.gateway_online,device.power!=null);
           return <button key={device.device_id} type="button" className="pilot-device-card"
             aria-pressed={device.device_id===binding?.device_id} onClick={()=>{if(device.device_id!==binding?.device_id)selectDevice(device.device_id);}}>
-            <span>{device.name}</span><strong data-tone={card.tone}>{card.label}</strong>
-            {device.collecting&&device.power!=null&&<small>{number(device.power,1)} W{device.quality==='reference'?'（参考）':''}</small>}
+            <span>{device.name}</span><MeterSource source={device.data_source}/><strong data-tone={card.tone}>{device.data_source==='simulator'&&card.tone==='idle'?'模拟空闲':device.data_source==='simulator'&&card.tone==='running'?'模拟运行':card.label}</strong>
+            {device.collecting&&device.power!=null&&<small>{number(device.power,1)} W{device.data_source!=='simulator'&&device.quality==='reference'?'（参考）':''}</small>}
           </button>;
         })}</div>
       </section>}
@@ -799,7 +806,7 @@ export default function Pilot({api}: {api:Request}) {
         {isOwner&&<>
           <section className="pilot-panel">
             <h2>洗衣机绑定</h2>
-            <p className="pilot-hint">使用树莓派配置里的插座设备编号（仅主管理员可修改）。</p>
+            <p className="pilot-hint">使用采集程序中的设备编号（仅主管理员可修改）。</p>
             {devices.length>0&&<ul className="pilot-binding-list">{devices.map(item=><li key={item.device_id}>
               <span><strong>{item.name}</strong> <small>{item.device_id}</small></span>
               <div className="pilot-actions">
@@ -832,22 +839,22 @@ export default function Pilot({api}: {api:Request}) {
         <section className="pilot-panel">
           <h2><Cloud size={19}/> 上传诊断</h2>
           <dl className="pilot-metrics">
-            <div><dt>树莓派</dt><dd>{cloud}</dd></div>
+            <div><dt>{gatewayName}</dt><dd>{cloud}</dd></div>
             <div><dt>最后采集</dt><dd>{stamp(collected)}</dd></div>
             <div><dt>最后成功上传</dt><dd>{stamp(uploaded)}</dd></div>
             <div><dt>待补传读数</dt><dd>{diagnostic?number(diagnostic.pending,0)+' 条':'未上报'}{diagnostic&&!report?.gateway_online&&<small>上次报告</small>}</dd></div>
             <div><dt>最后网关报告</dt><dd>{stamp(diagnostic?.reported_at)}</dd></div>
           </dl>
-          <p className="pilot-hint">{connected}。{diagnostic?.mode==='pi-hotspot'?'方案 1 · 树莓派开热点':diagnostic?.mode==='socket-wifi'?'方案 2 · 树莓派连接插座热点':'联网方案未上报'}。</p>
+          <p className="pilot-hint">{connected}。{simulated?'电脑模拟数据，未控制实物插座':diagnostic?.mode==='pi-hotspot'?'方案 1 · 树莓派开热点':diagnostic?.mode==='socket-wifi'?'方案 2 · 树莓派连接插座热点':'联网方案未上报'}。</p>
         </section>
         {binding&&<section className="pilot-panel"><h2>补记洗程</h2><p className="pilot-hint">按现场记录填写开始和结束时间。保存后可在下方洗程曲线上直接点击时间点标注阶段。</p><ManualCycle save={saveCycle}/></section>}
       </> : <>
         <section className="pilot-hero" aria-label="运行与用电概览">
           <div className="pilot-hero-state" data-tone={status.tone}>
-            <span className="pilot-overline"><WashingMachine size={17}/> 当前运行状态</span>
-            <strong><i aria-hidden="true"/>{status.label}</strong>
+            <span className="pilot-overline"><WashingMachine size={17}/> {simulated?'模拟状态 · 仅供测试':'当前运行状态'}</span>
+            <strong><i aria-hidden="true"/>{simulated&&status.tone==='idle'?'模拟空闲':simulated&&status.tone==='running'?'模拟运行':status.label}</strong>
             {current==='running'&&runMinutes!==null&&<p className="pilot-elapsed">已洗 {runMinutes} 分钟</p>}
-            <p>{report?.state_at?`${sample?'示例':report.state_source==='power_fallback'?'按当前功率推断':'规则判断'} · ${stamp(report.state_at)} 更新`:'等待有效状态上报'}</p>
+            <p>{report?.state_at?`${simulated?'模拟读数':report.state_source==='power_fallback'?'按当前功率推断':'规则判断'} · ${stamp(report.state_at)} 更新`:'等待有效状态上报'}</p>
             {currentPhase&&<p>最近标注阶段 · {phases[currentPhase.phase]}</p>}
             {binding&&!sample&&<button type="button" className="pilot-button pilot-sticker-button" onClick={()=>setSticker(binding)}><QrCode size={16}/>生成本机二维码</button>}
           </div>
@@ -855,7 +862,7 @@ export default function Pilot({api}: {api:Request}) {
             <strong>{number(stats?.kwh,3)} <small>kWh</small></strong>
             <p>{stats?.kwh!=null?precision(stats):'暂无可统计区间'}</p>
           </div>
-          <div className="pilot-hero-live"><span>树莓派 <b>{cloud}</b></span><span>插座供电 <b>{relay}</b></span><span>有功功率 <b>{report?.collecting?number(report.live?.power,1)+' W':'—'}{report?.collecting&&report.live?.quality==='reference'?'（参考）':''}</b></span></div>
+          <div className="pilot-hero-live"><span>{gatewayName} <b>{cloud}</b></span><span>插座供电 <b>{simulated?'不适用':relay}</b></span><span>有功功率 <b>{report?.collecting?number(report.live?.power,1)+' W':'—'}{!simulated&&report?.collecting&&report.live?.quality==='reference'?'（参考）':''}</b></span></div>
         </section>
         {auth&&!sample&&report&&!binding&&<div className="pilot-panel pilot-access"><div><h2>还未绑定洗衣机</h2><p className="pilot-hint">绑定插座设备编号后即可查看该设备的用电记录。</p></div><button className="pilot-button pilot-primary" onClick={()=>navigate('management')}>去绑定 <ArrowRight size={16}/></button></div>}
         <section className="pilot-panel pilot-anchor" id="usage" tabIndex={-1}>
@@ -864,7 +871,7 @@ export default function Pilot({api}: {api:Request}) {
             <label className="pilot-date">用电日期<input aria-label="用电日期" type="date" required max={today} value={date} onChange={e=>{if(e.target.value)setDate(e.target.value);}}/></label>
           </div>
           {stats&&<div className="pilot-panel-head pilot-usage-meta">
-            <p className="pilot-hint">{date===today?'今日':'当日'}记录用电 <strong>{number(stats.kwh,3)} kWh</strong></p>
+            <p className="pilot-hint">{date===today?'今日':'当日'}记录用电 <strong>{number(stats.kwh,3)} kWh</strong>{stats.simulation==='only'?' · 模拟数据':stats.simulation==='mixed'?' · 含模拟数据':''}</p>
             <div className="pilot-actions">
             {stats&&<span className="pilot-badge">{stats.missing_seconds>0?`缺失 ${runtime(stats.missing_seconds)}`:'记录完整'}</span>}
             {!sample&&binding&&<button className="pilot-button" onClick={()=>setTick(x=>x+1)}>更新曲线</button>}

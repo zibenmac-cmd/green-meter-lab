@@ -151,3 +151,17 @@ test('fresh heartbeat and late backfill do not mask an outage; recovery retries 
   assert.equal((await checkOfflineAlerts(db,now+4000)).recovered,0);
   assert.deepEqual(delivered,['绿电实验室 · 设备离线提醒','绿电实验室 · 设备已恢复在线']);
 });
+
+test('stopping a dedicated simulator does not trigger an offline webhook', async t => {
+  const {db,sqlite}=createD1(t);
+  const id='gml-sim-idle';
+  await bindPilot(db,{device_id:id,name:'模拟机'});
+  await saveAlertConfig(db,{enabled:true,webhook_url:'https://notifications.example.com/hook'});
+  const ts=Date.now();
+  sqlite.prepare('INSERT INTO live_v2(device_id,payload,received_at) VALUES(?,?,?)')
+    .run(id,JSON.stringify({profile:'greenpower-simulator-v1',timestamp:ts}),ts);
+  const notify=t.mock.method(globalThis,'fetch',async ()=>new Response(null,{status:204}));
+  const result=await checkOfflineAlerts(db,ts+30*60_000);
+  assert.equal(result.alerted,0);
+  assert.equal(notify.mock.callCount(),0);
+});

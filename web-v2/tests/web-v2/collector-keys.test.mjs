@@ -718,3 +718,93 @@ test('analytics uses single readings_v2 scan, caches results, and matches origin
     assert.deepEqual(await cachedRes.json(), actual);
   }
 });
+
+test('new simulator uploads are isolated from actual energy, training, and other meter IDs', async (t) => {
+  const { db, sqlite } = createD1(t);
+  const env = { DB: db, APP_NAME: '测试', ASSETS: {fetch: async()=>new Response('ok')} };
+  const id = 'gml-sim-lab';
+  const real = 'physical-meter';
+  const simKey = await bindCollector(env, {device_id:id});
+  const meterKey = await bindCollector(env, {device_id:real});
+  await bindPilot(db,{device_id:id,name:'测试机'});
+  await bindPilot(db,{device_id:real,name:'实体机'});
+  const post = async (path, body, key=simKey.key) => workerApp.fetch(new Request('https://example.com/api/'+path,{
+    method:'POST', headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),
+  }),env);
+  const now=Date.now()-5000;
+  const day=dayKey(now);
+  const profile='adc-shape-v1|socket128|client|192.168.1.2|8266|6400|128';
+  const session_id=crypto.randomUUID();
+  const meter={device_id:real,profile,readings:[now-1000,now].map(timestamp=>({
+    device_id:real,timestamp,session_id,source:'pi_socket128_NOT_identity_verified',quality:'reference',estimated_power_w:360,
+  }))};
+  assert.equal((await post('ingest',meter,meterKey.key)).status,200);
+  const saved = () => sqlite.prepare('SELECT * FROM readings_v2 WHERE device_id=? ORDER BY timestamp').all(real);
+  const before=saved();
+  const totals = async () => {
+    clearAnalyticsCache(db);
+    return (await analytics(new Request('https://example.com/api/analytics?from='+day+'&to='+day),env)).json();
+  };
+  const initial=await totals();
+  const upload={device_id:id,profile:'greenpower-simulator-v1',data_source:'simulator',
+    readings:[now-1000,now].map(timestamp=>({device_id:id,timestamp,session_id:'gml-sim-pc-test',estimated_power_w:900,quality:'reference'}))};
+  const sync={device_id:id,data_source:'simulator',reported_at_ms:now,status:{
+    connection:'receiving',mode:'pi-hotspot',relay:'on',state:'running',collected_at_ms:now,pending:0,
+  },events:[]};
+  assert.equal((await post('pilot/sync',sync)).status,409);
+  assert.equal((await post('ingest',upload,meterKey.key)).status,401);
+  assert.equal((await post('ingest',{...upload,device_id:real,readings:upload.readings.map(r=>({...r,device_id:real}))},meterKey.key)).status,400);
+  assert.equal((await post('pilot/sync',{...sync,device_id:real},meterKey.key)).status,400);
+  assert.equal((await post('ingest',{...upload,readings:upload.readings.map(r=>({...r,power_w:900,quality:'calibrated'}))})).status,400);
+  assert.equal((await post('ingest',upload)).status,200);
+  assert.equal((await (await post('ingest',upload)).json()).duplicates,2);
+  assert.equal((await post('pilot/sync',sync)).status,200);
+  const pilot=await readPilot(db,new URLSearchParams({device:id,date:day}));
+  assert.equal(pilot.data_source,'simulator');
+  assert.equal(pilot.relay,'unknown');
+  assert.equal(pilot.stats.simulation,'only');
+  assert.ok(pilot.chart.points.length && pilot.chart.points.every(p=>p.simulated));
+  assert.equal(pilot.devices.find(d=>d.device_id===real).data_source,'meter');
+  assert.equal((await listCollectorKeys(env)).devices.find(d=>d.device_id===id).data_source,'simulator');
+  const after=await totals();
+  assert.equal(after.live[0].device_id,real);
+  assert.equal((await post('ingest',{...meter,device_id:id,readings:meter.readings.map(r=>({...r,device_id:id}))})).status,409);
+  assert.equal(after.excluded_simulator_records, dayKey(now-1000)===day?2:1);
+  for(const key of ['kwh','peak','series','daily','records','locations']) assert.deepEqual(after[key],initial[key]);
+  assert.deepEqual(saved(),before);
+});
+
+test('legacy PC, poll and seed sessions retain historical values with clear source labels', async (t) => {
+  const { db, sqlite }=createD1(t);
+  const { readingSource }=await import('../../lib/meter-source.mjs');
+  for(const session_id of ['pc-sim-8ae37602','poll-washer-02-r18','poll-washer-01-9dce75','seed-washer-03-12']) {
+    assert.equal(readingSource({session_id,quality:'calibrated'}),'simulator');
+  }
+  assert.equal(readingSource({session_id:'meter-counter',quality:'calibrated'}),'unknown');
+  const id='washer-02';
+  await bindPilot(db,{device_id:id,name:'旧记录'});
+  const ts = Date.parse('2026-03-12T10:00:00+08:00');
+  const insert=sqlite.prepare("INSERT INTO readings_v2(device_id,timestamp,session_id,power,quality) VALUES(?,?,?,?, 'calibrated')");
+  for(const [i,s] of ['pc-sim-8ae37602','pc-sim-8ae37602','old','old'].entries()) insert.run(id,ts+i*1000,s,360);
+  const report=await readPilot(db,new URLSearchParams({device:id,date:'2026-03-12'}));
+  assert.equal(report.stats.simulation,'mixed');
+  assert.equal(report.stats.covered_seconds,2);
+  assert.ok(Math.abs(report.stats.kwh-0.0002)<1e-12);
+  assert.deepEqual(report.chart.points.map(r=>r.simulated),[true,false]);
+  const rows=sqlite.prepare('SELECT quality FROM readings_v2').all();
+  assert.equal(rows.filter(r=>r.quality==='calibrated').length,4);
+});
+
+test('simulation defaults to offline, rejects unsafe upload destinations and protects hardware IDs', async () => {
+  const { simulationClient } = await import('../../scripts/simulator-client.mjs');
+  const local='http://127.0.0.1:8795';
+  assert.equal(simulationClient(local,[]).preview,true);
+  assert.equal(simulationClient('',[]).preview,true);
+  assert.throws(()=>simulationClient('',['--upload']),/指定测试站地址/);
+  const preview=simulationClient(local,['--dry-run','--upload']);
+  await assert.rejects(preview.send('/api/ingest','',{}),/禁止上传/);
+  assert.throws(()=>simulationClient('http://example.com',['--upload']),/HTTPS/);
+  const client=simulationClient(local,['--upload']);
+  assert.throws(()=>client.validateDevice('washer-01'),/独立设备编号/);
+  client.validateDevice('gml-sim-pc');
+});

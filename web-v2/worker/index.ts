@@ -17,6 +17,7 @@ import { checkOfflineAlerts, publicAlertConfig, readAlertConfig, saveAlertConfig
 import { publicAddressRedirect } from '../lib/public-address.mjs';
 import { campusRoute } from './campus';
 import { scopeSQL } from '../lib/campus-v21.mjs';
+import { SIM_PREFIX, SIM_PROFILE, simulatorDevice, readingSource, simulatedSession } from '../lib/meter-source.mjs';
 import { CONFIG, dateRange, dayKey, validateConfig, validateRows, toCSV } from '../lib/energy-v2.mjs';
 import { FEATURE_VERSION, realSocketProfile, validateCapture, train, predict, labelKey, features } from '../lib/learning-v2.mjs';
 
@@ -209,7 +210,15 @@ async function live(env: { DB: D1Database }, scope?: URLSearchParams) {
       `SELECT payload,received_at FROM (SELECT *,CAST(json_extract(payload,'$.timestamp')AS INTEGER)AS timestamp FROM live_v2)r ${scope ? 'WHERE ' + scopeSQL(scope, 'r') : ''} ORDER BY received_at DESC`,
     ).all<{ payload: string; received_at: number }>()
   ).results;
-  return rows.map((r) => ({ ...JSON.parse(r.payload), received_at: r.received_at }));
+  const cutoff = now() - 60000;
+  return rows.map((r) => {
+    const payload = JSON.parse(r.payload);
+    return { ...payload, data_source: readingSource(payload), received_at: r.received_at };
+  }).sort((a, b) => {
+    // A new simulator should not displace a currently reporting physical gateway.
+    const priority = (entry: any) => entry.data_source !== 'simulator' && entry.timestamp >= cutoff ? 0 : 1;
+    return priority(a) - priority(b);
+  });
 }
 
 async function importRows(env: { DB: D1Database }, input: unknown) {
@@ -236,7 +245,7 @@ async function importRows(env: { DB: D1Database }, input: unknown) {
 }
 
 export function cte(start: number, end: number, filter = '1=1') {
-  return `WITH ordered AS(SELECT *,LAG(timestamp) OVER w AS prev,LAG(session_id) OVER w AS prev_session,LAG(power) OVER w AS pp,LAG(energy) OVER w AS pe,LAG(quality) OVER w AS pq,LAG(appliance_id) OVER w AS aid,LAG(state) OVER w AS ps FROM readings_v2 WHERE timestamp>=${start - 60000} AND timestamp<=${end + 60000} WINDOW w AS(PARTITION BY device_id ORDER BY timestamp)),spans AS(SELECT *,MAX(prev,${start}) AS s,MIN(timestamp,${end}) AS e,CASE WHEN energy IS NOT NULL AND pe IS NOT NULL THEN (energy-pe)/(timestamp-prev) ELSE (CASE WHEN appliance_id IS aid AND state=ps THEN(power+pp)*0.5 ELSE pp END)/3600000000 END AS density FROM ordered WHERE prev IS NOT NULL AND timestamp>prev AND timestamp-prev<=60000 AND session_id=prev_session AND quality=pq AND(energy IS NULL OR pe IS NULL OR energy>=pe) AND prev<${end} AND timestamp>${start} AND (${filter})),split AS(SELECT *,MIN(e,(CAST((s+28800000)/86400000 AS INTEGER)+1)*86400000-28800000) AS edge FROM spans),segments AS(SELECT device_id,prev,timestamp,aid,ps,pq,power,pp,s AS a,edge AS b,density FROM split WHERE edge>s UNION ALL SELECT device_id,prev,timestamp,aid,ps,pq,power,pp,edge AS a,e AS b,density FROM split WHERE e>edge)`;
+  return `WITH ordered AS(SELECT *,LAG(timestamp) OVER w AS prev,LAG(session_id) OVER w AS prev_session,LAG(power) OVER w AS pp,LAG(energy) OVER w AS pe,LAG(quality) OVER w AS pq,LAG(appliance_id) OVER w AS aid,LAG(state) OVER w AS ps FROM readings_v2 WHERE NOT (device_id GLOB 'gml-sim-*' AND session_id GLOB 'gml-sim-*') AND timestamp>=${start - 60000} AND timestamp<=${end + 60000} WINDOW w AS(PARTITION BY device_id ORDER BY timestamp)),spans AS(SELECT *,MAX(prev,${start}) AS s,MIN(timestamp,${end}) AS e,CASE WHEN energy IS NOT NULL AND pe IS NOT NULL THEN (energy-pe)/(timestamp-prev) ELSE (CASE WHEN appliance_id IS aid AND state=ps THEN(power+pp)*0.5 ELSE pp END)/3600000000 END AS density FROM ordered WHERE prev IS NOT NULL AND timestamp>prev AND timestamp-prev<=60000 AND session_id=prev_session AND quality=pq AND(energy IS NULL OR pe IS NULL OR energy>=pe) AND prev<${end} AND timestamp>${start} AND (${filter})),split AS(SELECT *,MIN(e,(CAST((s+28800000)/86400000 AS INTEGER)+1)*86400000-28800000) AS edge FROM spans),segments AS(SELECT device_id,prev,timestamp,aid,ps,pq,power,pp,s AS a,edge AS b,density FROM split WHERE edge>s UNION ALL SELECT device_id,prev,timestamp,aid,ps,pq,power,pp,edge AS a,e AS b,density FROM split WHERE e>edge)`;
 }
 
 export async function analytics(req: Request, env: { DB: D1Database }) {
@@ -316,15 +325,27 @@ export async function analytics(req: Request, env: { DB: D1Database }) {
   const locationsMap = new Map<string, { id: string; name: string; kwh: number; seconds: number }>();
 
   let records = 0;
+  let simulatedRecords = 0;
+  let excludedSimulatorRecords = 0;
   let gaps = 0;
   let resets = 0;
   let prev: ReadingRow | null = null;
 
   for (const curr of readingsRes.results) {
     if (prev && prev.device_id !== curr.device_id) prev = null;
+    // Dedicated simulator sessions never enter campus totals or rankings.
+    // Keep legacy totals intact and flag intervals containing old test data.
+    if (curr.device_id.startsWith(SIM_PREFIX) && curr.session_id.startsWith(SIM_PREFIX)) {
+      if (curr.timestamp >= start && curr.timestamp < end && matchesScope(curr.device_id, curr.timestamp, curr.timestamp, false)) {
+        excludedSimulatorRecords++;
+      }
+      prev = null;
+      continue;
+    }
 
     if (curr.timestamp >= start && curr.timestamp < end && matchesScope(curr.device_id, curr.timestamp, curr.timestamp, false)) {
       records += 1;
+      if (simulatedSession(curr.session_id)) simulatedRecords++;
       if (prev !== null) {
         if (curr.timestamp - prev.timestamp > 60000 || curr.session_id !== prev.session_id || curr.quality !== prev.quality) {
           gaps += 1;
@@ -451,6 +472,8 @@ export async function analytics(req: Request, env: { DB: D1Database }) {
     covered_seconds: days.reduce((s, d) => s + d.seconds, 0),
     peak: Math.max(0, ...list.map((a: any) => a.peak ?? 0)),
     ...quality,
+    simulated_records: simulatedRecords,
+    excluded_simulator_records: excludedSimulatorRecords,
     series,
     locations,
     live: latest,
@@ -477,7 +500,17 @@ async function ingest(req: Request, env: Env) {
   const rows = validateRows(raw),
     signal = input.windows || [],
     profile = String(input.profile || '');
-  if (!realSocketProfile(profile)) throw Error('网关需使用真实插座协议，不能把回环测试当作实测');
+  const dedicated = profile === SIM_PROFILE;
+  const virtual = dedicated || rows.some((row: ReadingRow) => simulatedSession(row.session_id));
+  if (dedicated || input.data_source === 'simulator' || rows.some((row: ReadingRow) => row.session_id.startsWith(SIM_PREFIX))) {
+    if (!dedicated || !simulatorDevice(device) || input.data_source !== 'simulator' ||
+        !rows.every((row: ReadingRow) => row.session_id.startsWith(SIM_PREFIX) && row.quality === 'reference')) {
+      throw Error('模拟器必须使用独立测试编号、模拟会话和参考读数');
+    }
+  } else if (virtual && !rows.every((row: ReadingRow) => simulatedSession(row.session_id))) {
+    throw Error('请将实测和模拟会话分批发送');
+  }
+  if (!dedicated && !realSocketProfile(profile)) throw Error('网关需使用真实插座协议，不能把回环测试当作实测');
   if (
     signal.length > 120 ||
     signal.some(
@@ -502,7 +535,16 @@ async function ingest(req: Request, env: Env) {
     isFloorDevice(env, device),
   ]);
   const previous = old ? JSON.parse(old.payload) : null;
-  const model = !isFloor && profile ? await currentModel(env, profile) : null;
+  if (!dedicated && previous?.profile === SIM_PROFILE) {
+    return json({error:'该编号已经用于模拟器，请使用独立电表编号'},409);
+  }
+  if (dedicated && (isFloor || (previous && previous.profile !== SIM_PROFILE))) {
+    return json({error:'编号已用于其他电表，请选择新的测试编号'},409);
+  }
+  if (dedicated && !previous && await env.DB.prepare('SELECT 1 FROM readings_v2 WHERE device_id=? LIMIT 1').bind(device).first()) {
+    return json({error:'编号已有历史读数，请选择新的测试编号'},409);
+  }
+  const model = !virtual && !isFloor && profile ? await currentModel(env, profile) : null;
   let streak = previous?.profile === profile ? previous.streak || 0 : 0,
     candidate = previous?.candidate || '',
     lastTime = previous?.signal?.time ? Date.parse(previous.signal.time) : 0,
@@ -550,19 +592,20 @@ async function ingest(req: Request, env: Env) {
         device,
         JSON.stringify({
           ...last,
+          data_source: virtual ? 'simulator' : readingSource({ ...last, source:raw.at(-1)?.source, profile }),
           signal: window,
           profile,
           match,
           streak,
           candidate,
-          protocol: 'socket128',
+          protocol: virtual ? 'simulator' : 'socket128',
           sample_rate_configured: input.sample_rate_configured || 6400,
         }),
         now(),
       )
       .run();
   }
-  if (signal.length > 0) {
+  if (!virtual && signal.length > 0) {
     const jobs = (
       await env.DB.prepare("SELECT * FROM capture_jobs_v2 WHERE status='capturing' AND profile=? AND ends_at>=?")
         .bind(profile, now() - 30000)
@@ -661,6 +704,11 @@ export default {
           device = collectorDevice(input.device_id);
         if (!(await collectorAuthorized(env, req.headers.get('authorization') || '', device))) {
           return json({ error: '采集密钥无效或不属于此设备' }, 401);
+        }
+        if (input.data_source === 'simulator') {
+          if (!simulatorDevice(device)) return json({error:'模拟器仅可同步独立测试设备'},400);
+          const liveRow = await env.DB.prepare('SELECT payload FROM live_v2 WHERE device_id=?').bind(device).first<{payload:string}>();
+          if (!liveRow || JSON.parse(liveRow.payload).profile !== SIM_PROFILE) return json({error:'请先上传对应的模拟读数'},409);
         }
         const res = await syncPilot(env.DB, device, input);
         clearPublicPilotCache(env.DB);
@@ -870,6 +918,7 @@ export default {
           throw Error('楼层总表包含混合负载，请使用单电器插座采集学习样本');
         }
         if (!a || !['off', 'standby', 'running'].includes(b.state)) throw Error('请先新增电器并选择实际状态');
+        if (d?.data_source === 'simulator') throw Error('虚拟电表数据不能用于实测训练');
         if (!d?.signal || now() - Date.parse(d.signal.time) > 30000 || !realSocketProfile(d.profile)) {
           throw Error('尚未接收到实时插座波形；请连接本机采集程序后再试');
         }

@@ -1,3 +1,4 @@
+import { MeterSource } from './meter-source';
 import React,{useCallback,useEffect,useMemo,useRef,useState}from'react';
 import{createRoot}from'react-dom/client';
 import{Zap,LayoutDashboard,Plug,ChartNoAxesCombined,Leaf,Database,Settings,ArrowUpRight,ArrowRight,Download,Upload,ChevronRight,ChevronLeft,CalendarDays,Wifi,WifiOff,Activity,Plus,X,Check,RefreshCw,Info,LockKeyhole,Copy,Clock3,Flame,Sparkles,Lightbulb,Monitor,Wind,Droplets,Target,LogOut,Menu,TriangleAlert,Cloud,Cpu,Building2,Trophy,ClipboardCheck,RotateCw,Trash2}from'lucide-react';
@@ -77,6 +78,7 @@ type GatewayDeviceItem = {
   gateway_online:boolean;
   collecting:boolean;
   power:number|null;
+  data_source?:string;
   quality:string|null;
   state:string;
   connection:string|null;
@@ -167,7 +169,7 @@ function GatewaySetup({enabled,openSetup,busy,run,notify,onRefresh}:{
 
   function revokeKey(item: GatewayKeyItem) {
     const warn = (item.gateway_online || item.pilot_bound)
-      ? `警告：设备「${item.device_id}」${item.gateway_online ? '当前正在在线上传' : '已绑定洗衣机看板'}，吊销该密钥（${item.key_hint}）将立即导致对应树莓派停止上传数据！确认吊销？`
+      ? `警告：设备「${item.device_id}」${item.gateway_online ? '当前正在在线上传' : '已绑定洗衣机看板'}，吊销该密钥（${item.key_hint}）将立即导致对应设备停止上传数据！确认吊销？`
       : `确认吊销设备「${item.device_id}」的采集密钥（${item.key_hint}）？吊销后无法恢复。`;
     if (!window.confirm(warn)) return;
     void run(async () => {
@@ -178,7 +180,7 @@ function GatewaySetup({enabled,openSetup,busy,run,notify,onRefresh}:{
   }
 
   function revokeLegacy() {
-    if (!window.confirm('确认吊销旧版通用采集密钥？使用该通用密钥的树莓派将立即停止上传数据。')) return;
+    if (!window.confirm('确认吊销旧版通用采集密钥？使用该通用密钥的设备将立即停止上传数据。')) return;
     void run(async () => {
       await api('/collector/keys', 'DELETE', { legacy: true });
       await loadKeys();
@@ -251,7 +253,7 @@ function GatewaySetup({enabled,openSetup,busy,run,notify,onRefresh}:{
         setReplaceExisting(false);
         await loadKeys();
         onRefresh();
-        notify(result.revoked_previous?`已为 ${result.device_id} 轮换密钥（吊销 ${result.revoked_previous} 个旧密钥）`:'设备专用密钥已生成，请复制到树莓派。');
+        notify(result.revoked_previous?`已为 ${result.device_id} 轮换密钥（吊销 ${result.revoked_previous} 个旧密钥）`:'设备专用密钥已生成，请复制到对应采集程序。');
       });
     }}>
       <div className="form-pair">
@@ -282,7 +284,7 @@ function GatewaySetup({enabled,openSetup,busy,run,notify,onRefresh}:{
         <button type="button" className="button" onClick={()=>downloadKeyTxt(credential)}><Download size={14}/>下载密钥存档</button>
         <button type="button" className="text-button" onClick={()=>setCredential(null)}>隐藏密钥</button>
       </div>
-      <p>离开此页后密钥将隐藏，请先保存到树莓派。</p>
+      <p>离开此页后密钥将隐藏，请先保存到对应采集程序。</p>
     </div>}
     {enabled&&keysAccessible&&<div className="gateway-key-list-wrap">
       <div className="gateway-list-head">
@@ -295,6 +297,7 @@ function GatewaySetup({enabled,openSetup,busy,run,notify,onRefresh}:{
           <div className="gateway-key-meta">
             <div className="gateway-key-title">
               <strong>{item.device_id}</strong>
+              <MeterSource source={item.data_source}/>
               {item.name&&item.name!==item.device_id&&<span>{item.name}</span>}
               {item.collecting
                 ?<span className="tag gateway-tag-online">在线采集中 · {item.power!=null?`${fmt(item.power,1)} W`:'—'}</span>
@@ -472,15 +475,15 @@ function App(){
  return <div className="app-shell"><aside className={showMenu?'sidebar open':'sidebar'}><a className="brand" href="/washer" onClick={e=>{if(!isAdminView){e.preventDefault();transition('overview')}}}><span className="brand-mark"><Zap size={25} fill="currentColor"/></span><div>绿电实验室<small>GREEN METER LAB</small></div></a><nav aria-label="主导航"><a className="nav-item" href="/washer"><Activity size={18}/><span>{isAdminView?'返回洗衣机监测':'洗衣机试点'}</span></a>{NAV_GROUPS.map(group=><div className="nav-group" key={group}><p className="nav-label">{group}</p>{visibleNav.filter(n=>n.group===group).map(n=><button className={tab===n.id?'nav-item active':'nav-item'} aria-current={tab===n.id?'page':undefined} key={n.id} onClick={()=>transition(n.id)}><n.icon size={18}/><span>{n.name}</span></button>)}</div>)}</nav><div className="sidebar-bottom"><span className="tiny-dot"/>{mode==='demo'?'正在查看演示':'真实数据空间'}<span className="version">v2.4.0</span></div></aside>{showMenu&&<button className="menu-shade" aria-label="关闭导航" onClick={()=>setShowMenu(false)}/>}
  <div className="workspace"><header className="topbar"><div className="breadcrumb"><button className="menu-toggle" aria-label="展开导航" onClick={()=>setShowMenu(!showMenu)}><Menu size={20}/></button><span>我的实验室</span><ChevronRight size={14}/><strong>{selectedNav.name}</strong></div><div className="top-actions"><button className={'mode-switch '+(mode==='demo'?'demo':'')} onClick={()=>setMode(mode==='demo'?'real':'demo')}><span className="tiny-dot"/>{mode==='demo'?'演示模式':'真实记录'}<ChevronRight size={13}/></button><button className="avatar" title={auth?'退出登录':'管理登录'} aria-label={auth?'退出登录':'管理登录'} onClick={()=>auth?void run(async()=>{await api('/auth/logout','POST');setAuth(false);setServer(null);setCatalog([]);setLearn({captures:[]});setRealLive({devices:[],recent:[]});setMessage('已退出真实数据访问')}):setLogin(true)}>{auth?<LogOut size={17}/>:<LockKeyhole size={17}/>}</button></div></header>
  <main><div className="page-intro"><div><div className="eyebrow">{selectedNav.en}</div><h1>{selectedNav.name}</h1><p>{selectedNav.description}</p></div>{['overview','devices','data'].includes(tab)&&<button className="button export" onClick={exportData}><Download size={16}/>导出记录</button>}</div>
- <div className={'data-notice '+(mode==='demo'?'demo-notice':'')}><div><Info size={16}/><span>{mode==='demo'?<><strong>你正在浏览演示数据</strong> · 以下为模拟的分时用电场景，不是插座实测。</>:<><strong>真实数据空间</strong> · {auth?'仅展示已上传或导入的记录；断连时段不补算。':'登录后查看你的记录，未登录不会读取真实数据。'}</>}</span></div>{mode==='demo'?<button onClick={()=>setMode('real')}>切换真实记录 <ArrowRight size={14}/></button>:!auth?<button onClick={()=>setLogin(true)}>管理登录 <ArrowRight size={14}/></button>:<span className="secured"><LockKeyhole size={12}/>访问已验证</span>}</div>
+ <div className={'data-notice '+(mode==='demo'?'demo-notice':'')}><div><Info size={16}/><span>{mode==='demo'?<><strong>你正在浏览演示数据</strong> · 以下为模拟的分时用电场景，不是插座实测。</>:<><strong>云端记录</strong> · {auth?'断连时段不补算。':'登录后查看你的记录，未登录不会读取真实数据。'}{auth&&server?.simulated_records>0&&<b> 当前统计含 {server.simulated_records} 条旧版模拟读数。</b>}{auth&&server?.excluded_simulator_records>0&&<b> 已排除 {server.excluded_simulator_records} 条测试读数。</b>}</>}</span></div>{mode==='demo'?<button onClick={()=>setMode('real')}>切换真实记录 <ArrowRight size={14}/></button>:!auth?<button onClick={()=>setLogin(true)}>管理登录 <ArrowRight size={14}/></button>:<span className="secured"><LockKeyhole size={12}/>访问已验证</span>}</div>
  {(error||campus.error||demoStats.error)&&<div className="error-notice"><TriangleAlert size={16}/>{error||campus.error||demoStats.error}<button onClick={()=>setTick(x=>x+1)}>重试</button></div>}
  {['overview','monitor','devices','insights','campus','effects','community'].includes(tab)&&<ScopeBar roster={campus.roster} scope={scope} setScope={setScope} showLevel={['overview','monitor','devices','insights'].includes(tab)}/> }
  {['overview','devices','insights'].includes(tab)&&<div className="filterbar"><div className="segmented">{[['1','今天'],['7','近 7 天'],['30','近 30 天']].map(([n,label])=><button key={n} className={preset===n?'selected':''} onClick={()=>period(n)}>{label}</button>)}</div><div className="date-inputs"><CalendarDays size={15}/><input aria-label="开始日期" type="date" value={from} onChange={e=>{setPreset('custom');setFrom(e.target.value)}}/><span>—</span><input aria-label="结束日期" type="date" value={to} onChange={e=>{setPreset('custom');setTo(e.target.value)}}/></div><span className="period-note">Asia / Shanghai · {Number.isFinite(rangeDays)?rangeDays:'—'} 天</span></div>}
  <div className="new-content">{tab==='campus'&&<CampusManagement data={campus} Panel={Panel} run={run} setMessage={setMessage} busy={busy} mode={mode} auth={auth} askLogin={()=>setLogin(true)}/>} {tab==='effects'&&<Effects data={campus} Panel={Panel} Chart={Chart} run={run} setMessage={setMessage} busy={busy} mode={mode} auth={auth} askLogin={()=>setLogin(true)} download={download} cfg={cfg}/>} {tab==='community'&&<Community data={campus} Panel={Panel} run={run} setMessage={setMessage} busy={busy} mode={mode} auth={auth} askLogin={()=>setLogin(true)} goEffects={()=>transition('effects')}/>}</div>
  {tab==='monitor'&&<>
  <Panel title="设备采集状态" action={<button className="button" onClick={()=>transition('data')}><Settings size={15}/>接入设置</button>}>
- <div className="live-status-row"><span className={'live-state '+(online?'online':'')}><span className="tiny-dot"/>{mode==='demo'?'演示模式':liveState}</span><strong>{mode==='demo'?'示例插座':live?.device_id||'尚无设备记录'}</strong><span>最后更新：{mode==='demo'?'模拟数据':clock(live?.timestamp)}</span></div>
- <div className="quality-grid"><div><span>当前功率</span><strong>{mode==='demo'?fmt(demo.rows.at(-1)?.power,1):online?fmt(live?.power,1):'—'} <small>W</small></strong></div><div><span>累计电表读数</span><strong>{mode==='real'?fmt(live?.energy,4):'—'} <small>kWh</small></strong></div><div><span>负载状态</span><strong>{mode==='demo'?'模拟场景':stateName(live?.state||'unknown')}</strong></div><div><span>测量质量</span><strong>{mode==='demo'?'演示':live?.quality==='calibrated'?'已标定':live?'参考估算':'尚无记录'}</strong></div></div>
+ <div className="live-status-row"><span className={'live-state '+(online?'online':'')}><span className="tiny-dot"/>{mode==='demo'?'演示模式':liveState}</span><strong>{mode==='demo'?'示例插座':live?.device_id||'尚无设备记录'}</strong>{live&&<MeterSource source={live.data_source}/>}<span>最后更新：{mode==='demo'?'模拟数据':clock(live?.timestamp)}</span></div>
+ <div className="quality-grid"><div><span>当前功率</span><strong>{mode==='demo'?fmt(demo.rows.at(-1)?.power,1):online?fmt(live?.power,1):'—'} <small>W</small></strong></div><div><span>累计电表读数</span><strong>{mode==='real'?fmt(live?.energy,4):'—'} <small>kWh</small></strong></div><div><span>负载状态</span><strong>{mode==='demo'?'模拟场景':stateName(live?.state||'unknown')}</strong></div><div><span>测量质量</span><strong>{mode==='demo'?'演示':live?.data_source==='simulator'?'模拟值':live?.quality==='calibrated'?'已标定':live?'参考估算':'尚无记录'}</strong></div></div>
  <p className="helper">超过 60 秒未收到新记录显示数据中断。没有累计读数时保留空值；参考瓦数不作为已标定计量。</p></Panel>
  <Panel title="最新原始波形" caption="最近一帧 128 对 ADC，电压、电流各自成图；不是已标定的物理单位。">{mode==='real'&&online&&live?.signal?<div className="wave-grid"><div><strong>电压通道 · ADC</strong><Wave values={live.signal.voltagePreviewADC} color="#2c7255"/></div><div><strong>电流通道 · ADC</strong><Wave values={live.signal.currentPreviewADC} color="#c78d52"/></div></div>:<Empty title="等待实时原始波形" text="收到网关上传的原始波形后显示。树莓派当前同步用电摘要。"/>}</Panel>
  <Panel title="学习与识别" caption="设备接通后，可到电器学习页面记录实际状态。"><div className="monitor-learning"><div><strong>{mode==='real'&&learn.model?.validation?.passed?'参考识别已启用':'尚未启用识别模型'}</strong><p>电器名称来自人工标注或通过验证的模型，未知状态保留为未知。</p></div><button className="button" onClick={()=>transition('learning')}>打开电器学习<ArrowRight size={15}/></button></div></Panel>

@@ -1,3 +1,4 @@
+import { readingSource, simulatedSession } from '../lib/meter-source.mjs';
 import { dateRange, dayKey, DAY } from '../lib/energy-v2.mjs';
 import {
   bindPilot,
@@ -31,6 +32,7 @@ export type PilotDeviceSummary = {
   collecting: boolean;
   offline: boolean;
   state: string;
+  data_source: string;
   state_source: string;
   state_at: number | null;
   power: number | null;
@@ -130,8 +132,8 @@ export async function syncPilot(db: D1Database, device: string, data: any) {
     collected_at: optionalTime(snapshot.collected_at_ms),
     uploaded_at: optionalTime(snapshot.uploaded_at_ms),
     pending: snapshot.pending,
-    mode: ['pi-hotspot', 'socket-wifi'].includes(snapshot.mode) ? snapshot.mode : 'unknown',
-    relay: ['on', 'off'].includes(snapshot.relay) ? snapshot.relay : 'unknown',
+    mode: data.data_source === 'simulator' ? 'simulator' : ['pi-hotspot', 'socket-wifi'].includes(snapshot.mode) ? snapshot.mode : 'unknown',
+    relay: data.data_source !== 'simulator' && ['on', 'off'].includes(snapshot.relay) ? snapshot.relay : 'unknown',
   };
   const statements = events.map((event: any) => {
     if (!event || !Object.hasOwn(endings, event.event_type)) throw Error('洗程事件无效');
@@ -191,12 +193,19 @@ async function fetchReadings(db: D1Database, device: string, from: number, to: n
 function computeEnergy(rows: ReadingRow[], start: number, end: number) {
   if (end <= start) return { kwh: null, covered_seconds: 0, missing_seconds: 0, estimated: false, reference: false };
   let kwh = 0;
+  let virtual = false;
+  let other = false;
   let covered = 0;
   let estimated = false;
   let reference = false;
   let prev: ReadingRow | null = null;
   for (const curr of rows) {
-    if (isContinuous(prev, curr) && curr.timestamp > start && prev!.timestamp < end) {
+    const continuous = isContinuous(prev, curr) && curr.timestamp > start && prev!.timestamp < end;
+    if (continuous || (curr.timestamp >= start && curr.timestamp < end)) {
+      if (simulatedSession(curr.session_id)) virtual = true;
+      else other = true;
+    }
+    if (continuous) {
       const duration = Math.min(curr.timestamp, end) - Math.max(prev!.timestamp, start);
       if (duration > 0) {
         const hasEnergy = curr.energy !== null && prev!.energy !== null;
@@ -213,6 +222,7 @@ function computeEnergy(rows: ReadingRow[], start: number, end: number) {
   }
   return {
     kwh: covered > 0 ? kwh : null,
+    simulation: virtual ? (other ? 'mixed' : 'only') : 'none',
     covered_seconds: covered / 1000,
     missing_seconds: Math.max(0, end - start - covered) / 1000,
     estimated,
@@ -221,7 +231,7 @@ function computeEnergy(rows: ReadingRow[], start: number, end: number) {
 }
 
 function computeSeries(rows: ReadingRow[], start: number, end: number, step: number) {
-  type Bucket = { first: number; last: number; sum: number; count: number; quality: string; segment: number };
+  type Bucket = { first: number; last: number; sum: number; count: number; quality: string; segment: number; simulated: boolean };
   const buckets = new Map<string, Bucket>();
   let segment = 0;
   let prev: ReadingRow | null = null;
@@ -238,7 +248,7 @@ function computeSeries(rows: ReadingRow[], start: number, end: number, step: num
       existing.sum += curr.power;
       existing.count += 1;
     } else {
-      buckets.set(key, { first: curr.timestamp, last: curr.timestamp, sum: curr.power, count: 1, quality: curr.quality, segment });
+      buckets.set(key, { first: curr.timestamp, last: curr.timestamp, sum: curr.power, count: 1, quality: curr.quality, segment, simulated: simulatedSession(curr.session_id) });
     }
   }
   const ordered = [...buckets.values()].sort((a, b) => a.first - b.first);
@@ -247,6 +257,7 @@ function computeSeries(rows: ReadingRow[], start: number, end: number, step: num
     last: b.last,
     power: Math.round((b.sum / b.count) * 100) / 100,
     quality: b.quality,
+    simulated: b.simulated,
     segment: b.segment,
   }));
   return { points, truncated: ordered.length > 1600 };
@@ -284,7 +295,7 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
     const collecting = Boolean(live && now-live.timestamp<MAX_GAP && now-(row?.live_received ?? 0)<MAX_GAP &&
       (!diagnostic || (gateway_online && diagnostic.connection==='receiving' && diagnostic.collected_at && now-diagnostic.collected_at<MAX_GAP)));
     const summary: PilotDeviceSummary = {
-      ...item, gateway_online, collecting, ...resolvePilotState(collecting, diagnostic, live),
+      ...item, data_source: readingSource(live), gateway_online, collecting, ...resolvePilotState(collecting, diagnostic, live),
       offline: gateway_online===false || diagnostic?.connection==='offline' ||
         (!diagnostic && Boolean(row?.live_received) && !collecting),
       power: collecting ? live.power ?? null : null, quality: collecting ? live.quality ?? null : null,
@@ -301,8 +312,8 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
   const summary = {
     ...selected, binding, devices, date, now, viewer,
     last_cycle_update: row?.cycle_update ?? null,
-    live: live ? {timestamp:live.timestamp, power:live.power, quality:live.quality, session_id:live.session_id} : null,
-    relay: selected.gateway_online ? diagnostic?.relay ?? 'unknown' : 'unknown',
+    live: live ? {data_source:selected.data_source, timestamp:live.timestamp, power:live.power, quality:live.quality, session_id:live.session_id} : null,
+    relay: selected.gateway_online && selected.data_source !== 'simulator' ? diagnostic?.relay ?? 'unknown' : 'unknown',
     ...(isManager ? { diagnostic, last_cloud_reading_at: row?.live_received ?? null } : {}),
   };
   if(query.get('live')==='1') return summary;

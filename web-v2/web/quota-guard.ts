@@ -1,5 +1,5 @@
 export const D1_QUOTA_MESSAGE =
-  '云端数据库今日免费读取额度已达上限（北京时间每日 08:00 自动重置），已自动暂停高频刷新；树莓派网关数据已在本地安全缓存，恢复后会自动补传。';
+  '云端数据库今日免费读取额度已达上限（北京时间每日 08:00 自动重置），已自动暂停高频刷新。请在采集端查看待上传记录。';
 
 export const D1_QUOTA_RE = /daily row read limit|exceeded D1|D1_ERROR/i;
 export const D1_QUOTA_COOLDOWN_MS = 300_000;

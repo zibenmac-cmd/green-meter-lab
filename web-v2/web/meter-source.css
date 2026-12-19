@@ -1,0 +1,12 @@
+span.meter-source {
+  display:inline-flex; align-items:center; gap:6px; width:fit-content;
+  border-radius:20px; padding:4px 9px; font-size:12px; font-weight:650;
+  line-height:1.35; letter-spacing:0; white-space:nowrap; vertical-align:middle;
+  color:#4e5b5f; background:#e9edef;
+}
+span.meter-source::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor }
+span.meter-source[data-source="meter"] { color:#175b44; background:#def2e9 }
+span.meter-source:is([data-source="simulator"],[data-source="demo"]) { color:#653886; background:#f0e5fa }
+.pilot-title-line { display:flex; flex-wrap:wrap; align-items:center; gap:10px }
+.pilot-page-title>div { min-width:0; overflow-wrap:anywhere }
+.pilot-device-card .meter-source { margin:2px 0 }

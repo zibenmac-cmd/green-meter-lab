@@ -1,3 +1,5 @@
+import { readingSource } from '../lib/meter-source.mjs';
+
 type Store = { DB: D1Database };
 type AuthCacheEntry =
   | { expires: number; kind: 'scoped'; device_id: string }
@@ -35,6 +37,7 @@ export type UnifiedDeviceInventoryItem = {
   collecting: boolean;
   power: number | null;
   quality: string | null;
+  data_source: string;
   state: string;
   connection: string | null;
   mode: string | null;
@@ -358,6 +361,7 @@ export async function listCollectorKeys(env: Store) {
       gateway_online,
       collecting,
       power: typeof livePayload?.power === 'number' && Number.isFinite(livePayload.power) ? livePayload.power : null,
+      data_source: readingSource(livePayload),
       quality: typeof livePayload?.quality === 'string' ? livePayload.quality : null,
       state,
       connection: typeof gwPayload?.connection === 'string' ? gwPayload.connection : null,

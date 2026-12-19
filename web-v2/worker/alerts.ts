@@ -1,4 +1,5 @@
 import { readBindings } from './pilot';
+import { SIM_PROFILE } from '../lib/meter-source.mjs';
 
 export const ALERT_CONFIG_ID = 'pilot_alert_config';
 export const ALERT_STATE_ID = 'pilot_alert_state';
@@ -168,6 +169,8 @@ export async function checkOfflineAlerts(db: D1Database, now = Date.now()) {
       if (!reported && !latest) continue;
       const report = reported ? JSON.parse(reported.payload) : null;
       const reading = latest ? JSON.parse(latest.payload) : null;
+      // Stopping a dedicated test session is not a physical gateway outage.
+      if (reading?.profile === SIM_PROFILE) continue;
       if (report?.connection === 'collection_paused' && reported && now-reported.received_at < thresholdMs) continue;
       // A heartbeat or a batch of old points cannot stand in for a recent measurement.
       const lastSeen = Math.max(item.bound_at,
