@@ -125,9 +125,18 @@
   .pilot-metrics{grid-template-columns:repeat(auto-fit,minmax(112px,1fr))}
   .pilot-chart text{font-size:24px}
 }
-.pilot-device-group h2{margin:0 0 9px;font-size:16px}
-.pilot-device-wall{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:9px}
-.pilot-device-card{display:grid;text-align:left;gap:4px;min-width:0;padding:12px;border:1px solid #cfddd2;border-radius:10px;background:#fff;color:#17392e;cursor:pointer;overflow-wrap:anywhere}
+.pilot-device-group h2{margin:0;font-size:16px}
+.pilot-device-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.pilot-device-summary{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pilot-device-counts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.pilot-count-pill{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:650;background:#eef3ec;color:#425f52}
+.pilot-count-pill[data-tone=idle]{background:#dcf2e3;color:#17653e}
+.pilot-count-pill[data-tone=running]{background:#faebd0;color:#825019}
+.pilot-count-pill[data-tone=offline]{background:#f9eae6;color:#8c3322}
+.pilot-device-wall{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+.pilot-device-card{display:grid;text-align:left;gap:5px;min-width:0;padding:12px 14px;border:1px solid #cfddd2;border-radius:11px;background:#fff;color:#17392e;cursor:pointer;overflow-wrap:anywhere;transition:border-color .15s ease,background-color .15s ease}
+.pilot-device-card-top{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:13px;font-weight:650}
+.pilot-binding-info{min-width:0;display:grid;gap:4px}
 .pilot-device-card:hover,.pilot-device-card[aria-pressed=true]{border-color:#28735a;background:#eaf5ec}
 .pilot-device-card strong[data-tone=idle]{color:#1b6b45}
 .pilot-device-card strong[data-tone=running]{color:#825019}

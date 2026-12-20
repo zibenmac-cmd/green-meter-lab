@@ -123,12 +123,29 @@ function PowerChart({chart, start, end, marks=[], onPickTime}: {
   </>;
 }
 
-function BindingForm({binding, save, busy}: {binding: Binding | null;save: (data:Binding)=>void;busy: boolean}) {
-  const [device,setDevice]=useState(binding?.device_id ?? '');
-  const [name,setName]=useState(binding?.name ?? '洗衣机 01');
-  return <form className="pilot-form" onSubmit={e=>{e.preventDefault();save({device_id:device.trim(),name:name.trim()});}}>
-    <label>插座设备编号<input readOnly={!!binding} required value={device} onChange={e=>setDevice(e.target.value)} pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}" placeholder="washer-01"/></label>
-    <label>显示名称<input required value={name} onChange={e=>setName(e.target.value)} maxLength={32}/></label>
+function nextWasherSuggestion(devices: Binding[]) {
+  const existing = new Set(devices.map(d => d.device_id.toLowerCase()));
+  for (let i = devices.length + 1; i <= 99; i++) {
+    const num = String(i).padStart(2, '0');
+    const id = `washer-${num}`;
+    if (!existing.has(id)) return { device_id: id, name: `洗衣机 ${num}` };
+  }
+  return { device_id: '', name: '新洗衣机' };
+}
+
+function BindingForm({binding, suggestion, save, busy}: {
+  binding: Binding | null;
+  suggestion: { device_id: string; name: string };
+  save: (data: Binding & { issueKey: boolean }) => void;
+  busy: boolean;
+}) {
+  const [device,setDevice]=useState(binding?.device_id ?? suggestion.device_id);
+  const [name,setName]=useState(binding?.name ?? suggestion.name);
+  const [issueKey,setIssueKey]=useState(!binding);
+  return <form className="pilot-form" onSubmit={e=>{e.preventDefault();save({device_id:device.trim(),name:name.trim(),issueKey:!binding&&issueKey});}}>
+    <label>插座设备编号<input readOnly={!!binding} required value={device} onChange={e=>setDevice(e.target.value)} pattern="[A-Za-z0-9][A-Za-z0-9_\x2d]{0,63}" placeholder="washer-02"/></label>
+    <label>显示名称<input required value={name} onChange={e=>setName(e.target.value)} maxLength={32} placeholder="如：1楼洗衣机02"/></label>
+    {!binding&&<label className="pilot-key-check"><input type="checkbox" checked={issueKey} onChange={e=>setIssueKey(e.target.checked)}/>同时生成采集上传密钥</label>}
     <button className="pilot-button pilot-primary" disabled={busy}>{binding?'保存名称':'新增洗衣机'}</button>
   </form>;
 }
@@ -568,6 +585,7 @@ export default function Pilot({api}: {api:Request}) {
   const [cycleId,setCycleId]=useState('');
   const [deviceId,setDeviceId]=useState(()=>new URLSearchParams(location.search).get('device')||'');
   const [bindingEdit,setBindingEdit]=useState<Binding|null>(null);
+  const [issuedOnAdd,setIssuedOnAdd]=useState<{device_id:string; name:string; key:string}|null>(null);
   const [sticker,setSticker]=useState<Binding|null>(null);
   const [pickedTime,setPickedTime]=useState('');
   const [editors,setEditors]=useState<string[]>([]);
@@ -803,14 +821,31 @@ export default function Pilot({api}: {api:Request}) {
         <AdminSignIn api={api} status={authStatus} layout="pilot" onSuccess={()=>{setAuth(true);setLogin(false);}}/>
       </section>}
       <div className="pilot-page-title pilot-anchor" id={manage?'management':'overview'} tabIndex={-1}><div><div className="pilot-title-line"><h1>{manage?'监测管理':'洗衣机监测'}</h1>{binding&&<MeterSource source={source}/>}</div><p>{binding?(binding.name===binding.device_id?binding.name:`${binding.name} · ${binding.device_id}`):'洗衣机用电试点'}{auth&&data?.viewer?.email?` · ${isOwner?'主管理员':'协作成员'}（${data.viewer.email}）`:!sample?' · 公开只读监测':''}</p></div></div>
-      {(devices.length>1||(!binding&&devices.length>0))&&<section className="pilot-device-group" aria-label="多台洗衣机状态">
-        <h2>全部洗衣机</h2>
+      {devices.length>0&&!sample&&<section className="pilot-device-group" aria-label="全部洗衣机状态">
+        <div className="pilot-device-head">
+          <div className="pilot-device-summary">
+            <h2>全部洗衣机（{devices.length} 台）</h2>
+            <div className="pilot-device-counts">
+              <span className="pilot-count-pill" data-tone="idle">空闲 {devices.filter(d=>availability(d.state,d.offline?false:d.gateway_online,d.power!=null).tone==='idle').length}</span>
+              <span className="pilot-count-pill" data-tone="running">运行中 {devices.filter(d=>availability(d.state,d.offline?false:d.gateway_online,d.power!=null).tone==='running').length}</span>
+              <span className="pilot-count-pill" data-tone="offline">离线 {devices.filter(d=>availability(d.state,d.offline?false:d.gateway_online,d.power!=null).tone==='offline').length}</span>
+            </div>
+          </div>
+          {isOwner&&!manage&&<button type="button" className="pilot-button" onClick={()=>navigate('management')}>+ 添加 / 管理洗衣机</button>}
+        </div>
         <div className="pilot-device-wall">{devices.map(device=>{
           const card=availability(device.state,device.offline?false:device.gateway_online,device.power!=null);
+          const mins=card.tone==='running'&&device.active_cycle_started_at&&report?.now
+            ? Math.max(1,Math.floor((report.now-device.active_cycle_started_at)/60_000))
+            : null;
           return <button key={device.device_id} type="button" className="pilot-device-card"
             aria-pressed={device.device_id===binding?.device_id} onClick={()=>{if(device.device_id!==binding?.device_id)selectDevice(device.device_id);}}>
-            <span>{device.name}</span><MeterSource source={device.data_source}/><strong data-tone={card.tone}>{device.data_source==='simulator'&&card.tone==='idle'?'模拟空闲':device.data_source==='simulator'&&card.tone==='running'?'模拟运行':card.label}</strong>
-            {device.collecting&&device.power!=null&&<small>{number(device.power,1)} W{device.data_source!=='simulator'&&device.quality==='reference'?'（参考）':''}</small>}
+            <div className="pilot-device-card-top">
+              <span>{device.name}</span>
+              <MeterSource source={device.data_source}/>
+            </div>
+            <strong data-tone={card.tone}>{device.data_source==='simulator'&&card.tone==='idle'?'模拟空闲':device.data_source==='simulator'&&card.tone==='running'?'模拟运行':card.label}{mins!==null?` · ${mins} 分钟`:''}</strong>
+            <small>{device.collecting&&device.power!=null?`${number(device.power,1)} W${device.data_source!=='simulator'&&device.quality==='reference'?'（参考）':''}`:device.device_id}</small>
           </button>;
         })}</div>
       </section>}
@@ -819,30 +854,56 @@ export default function Pilot({api}: {api:Request}) {
       {manage ? <>
         {isOwner&&<>
           <section className="pilot-panel">
-            <h2>洗衣机绑定</h2>
-            <p className="pilot-hint">使用采集程序中的设备编号（仅主管理员可修改）。</p>
-            {devices.length>0&&<ul className="pilot-binding-list">{devices.map(item=><li key={item.device_id}>
-              <span><strong>{item.name}</strong> <small>{item.device_id}</small></span>
-              <div className="pilot-actions">
-                <button className="pilot-button" onClick={()=>setBindingEdit(item)}>重命名</button>
-                <button className="pilot-button" onClick={()=>setSticker(item)}><QrCode size={16}/>生成本机二维码</button>
-                <button className="pilot-button" disabled={busy} onClick={()=>{
-                  if(!window.confirm(`移除「${item.name}」的网页绑定？历史记录会保留。`))return;
-                  void action(async()=>{
-                    const result=await api('/pilot/binding','DELETE',{device_id:item.device_id});
-                    if(bindingEdit?.device_id===item.device_id)setBindingEdit(null);
-                    if(binding?.device_id===item.device_id)selectDevice(result.bindings[0]?.device_id??'');
-                    setTick(x=>x+1);setMessage('洗衣机绑定已移除');
-                  });
-                }}>移除</button>
-              </div>
-            </li>)}</ul>}
-            <BindingForm busy={busy} key={bindingEdit?.device_id??'new'} binding={bindingEdit} save={value=>void action(async()=>{
+            <h2>洗衣机绑定与新增（已绑定 {devices.length} / 20 台）</h2>
+            <p className="pilot-hint">每新增一台洗衣机，顶部「全部洗衣机」卡片墙会自动增加对应状态卡片并支持独立切换查看（仅主管理员可修改）。</p>
+            {devices.length>0&&<ul className="pilot-binding-list">{devices.map(item=>{
+              const card=availability(item.state,item.offline?false:item.gateway_online,item.power!=null);
+              return <li key={item.device_id}>
+                <div className="pilot-binding-info">
+                  <div className="pilot-key-title">
+                    <strong>{item.name}</strong>
+                    <span className="pilot-count-pill" data-tone={card.tone}>{card.label}</span>
+                    <MeterSource source={item.data_source}/>
+                  </div>
+                  <small>{item.device_id}{item.collecting&&item.power!=null?` · ${number(item.power,1)} W`:''}</small>
+                </div>
+                <div className="pilot-actions">
+                  <button className="pilot-button" onClick={()=>{selectDevice(item.device_id);navigate('overview');}}>查看</button>
+                  <button className="pilot-button" onClick={()=>setBindingEdit(item)}>重命名</button>
+                  <button className="pilot-button" onClick={()=>setSticker(item)}><QrCode size={16}/>二维码</button>
+                  <button className="pilot-button pilot-button-danger" disabled={busy} onClick={()=>{
+                    if(!window.confirm(`移除「${item.name}」的网页绑定？历史记录会保留。`))return;
+                    void action(async()=>{
+                      const result=await api('/pilot/binding','DELETE',{device_id:item.device_id});
+                      if(bindingEdit?.device_id===item.device_id)setBindingEdit(null);
+                      if(binding?.device_id===item.device_id)selectDevice(result.bindings[0]?.device_id??'');
+                      setTick(x=>x+1);setMessage('洗衣机绑定已移除');
+                    });
+                  }}>移除</button>
+                </div>
+              </li>;
+            })}</ul>}
+            <BindingForm busy={busy} key={bindingEdit?.device_id??`new-${devices.length}`} binding={bindingEdit} suggestion={nextWasherSuggestion(devices)} save={value=>void action(async()=>{
               if(!bindingEdit&&devices.some(item=>item.device_id===value.device_id))throw Error('该设备已绑定，请使用重命名。');
-              await api('/pilot/binding','PUT',value);
-              selectDevice(value.device_id);setBindingEdit(null);setTick(x=>x+1);setMessage('洗衣机绑定已保存');
+              await api('/pilot/binding','PUT',{device_id:value.device_id,name:value.name});
+              if(value.issueKey){
+                const issued=await api('/collector/bind','POST',{device_id:value.device_id,note:`${value.name} 上传密钥`});
+                setIssuedOnAdd({device_id:value.device_id,name:value.name,key:issued.key});
+                setMessage(`已新增「${value.name}」并生成专属采集密钥，请及时复制保存。`);
+              } else {
+                setMessage(bindingEdit?`已更新「${value.name}」`:`已新增「${value.name}」，顶部状态墙已同步显示`);
+              }
+              selectDevice(value.device_id);setBindingEdit(null);setTick(x=>x+1);
             })}/>
             {bindingEdit&&<button className="pilot-button pilot-edit-cancel" onClick={()=>setBindingEdit(null)}>取消重命名</button>}
+            {issuedOnAdd&&<div className="pilot-key-issued">
+              <p className="pilot-hint"><strong>{issuedOnAdd.name}（{issuedOnAdd.device_id}）</strong>专属采集密钥（仅显示一次，请复制到对应树莓派）：</p>
+              <div className="pilot-form">
+                <input readOnly value={issuedOnAdd.key} aria-label="新洗衣机采集密钥"/>
+                <button type="button" className="pilot-button" onClick={()=>{navigator.clipboard?.writeText(issuedOnAdd.key);setMessage('采集密钥已复制');}}><Copy size={15}/>复制密钥</button>
+                <button type="button" className="pilot-button" onClick={()=>setIssuedOnAdd(null)}>关闭</button>
+              </div>
+            </div>}
           </section>
           <AlertSettingsPanel api={api}/>
           <CollectorKeyPanel api={api} busy={busy} notify={setMessage} setError={setError} onRefresh={()=>setTick(x=>x+1)}/>
