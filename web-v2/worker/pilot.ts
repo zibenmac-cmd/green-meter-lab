@@ -1,5 +1,6 @@
 import { readingSource, simulatedSession } from '../lib/meter-source.mjs';
 import { dateRange, dayKey, DAY } from '../lib/energy-v2.mjs';
+import { estimateWashEta, segmentWashPhases } from '../lib/wash-phase.mjs';
 import {
   bindPilot,
   collectorDevice,
@@ -348,11 +349,16 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
       db.prepare(`SELECT timestamp,phase${isManager?',updated_by':''} FROM pilot_phase_marks WHERE device_id=? AND cycle_id=? ORDER BY timestamp LIMIT 100`)
         .bind(device, cycle.id).all(),
     ]);
+    const scopedRows = cycleRows.filter(r => r.timestamp >= cycle.started_at && r.timestamp <= cycleEnd);
+    const autoPhases = segmentWashPhases(scopedRows);
+    const eta = estimateWashEta(cycle, recent.results, autoPhases, now);
     detail = {
       ...visibleCycle(cycle),
       energy: computeEnergy(cycleRows, cycle.started_at, cycleEnd),
       chart: computeSeries(cycleRows, cycle.started_at, cycleEnd, 60_000),
       marks: marksRes.results,
+      auto_phases: autoPhases,
+      eta,
     };
   }
   const list = recent.results.map(visibleCycle);

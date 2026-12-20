@@ -19,7 +19,10 @@ type Device = Binding & { data_source?:string; gateway_online: boolean | null; c
 type Cycle = {
   id: string; started_at: number; ended_at: number | null; source: string; outcome: string; program: string | null; updated_by?: string | null;
 };
-type Detail = Cycle & { energy: Energy; chart: ChartData; marks: {timestamp: number; phase: string; updated_by?: string | null}[] };
+type AutoPhaseSegment = { phase: string; start: number; end: number; duration_s: number; avg_w: number; max_w: number; avg_pf: number | null };
+type AutoPhases = { idle_w: number; phases: AutoPhaseSegment[]; current_phase: string | null; spin_count: number; has_heating: boolean; recommended_end_timeout_s: number };
+type WashEta = { status: 'finishing' | 'ready' | 'collecting'; min_minutes: number | null; max_minutes: number | null; median_minutes?: number; source: string; sample_count: number; required_samples: number };
+type Detail = Cycle & { energy: Energy; chart: ChartData; marks: {timestamp: number; phase: string; updated_by?: string | null}[]; auto_phases?: AutoPhases; eta?: WashEta | null };
 type Viewer = { role: 'public' | 'editor' | 'owner'; email: string | null };
 type Report = {
   data_source?: string;
@@ -34,6 +37,17 @@ type Report = {
 };
 const programs: Record<string,string> = { quick:'快洗', standard:'标准', other:'其他' };
 const phases: Record<string,string> = { wash:'洗涤', rinse:'漂洗', spin:'脱水', other:'其他' };
+const autoPhaseNames: Record<string,string> = { wash:'洗涤', rinse:'漂洗', spin:'高速脱水', heat:'加热', water:'进/排水', idle:'静置', other:'其他' };
+const etaSummary = (eta?: WashEta | null) => {
+  if (!eta) return '';
+  if (eta.status === 'finishing') return `脱水收尾，预计还剩 ${eta.min_minutes}–${eta.max_minutes} 分钟`;
+  if (eta.status === 'ready' && eta.min_minutes != null && eta.max_minutes != null) {
+    const span = eta.min_minutes === eta.max_minutes ? `${eta.min_minutes}` : `${eta.min_minutes}–${eta.max_minutes}`;
+    return `预计还剩 ${span} 分钟（参考 ${eta.sample_count} 次历史洗程）`;
+  }
+  return `剩余时间样本积累中（${eta.sample_count}/${eta.required_samples}）`;
+};
+const activeAutoPhases = (auto?: AutoPhases) => (auto?.phases ?? []).filter(p => ['wash','rinse','spin','heat'].includes(p.phase) && p.duration_s >= 30);
 function availability(state?: string, online?: boolean | null, hasStatus = false) {
   if (online === false) return { label:'设备离线', tone:'offline' };
   if (state==='off'||state==='standby') return { label:'空闲可用', tone:'idle' };
@@ -853,9 +867,9 @@ export default function Pilot({api}: {api:Request}) {
           <div className="pilot-hero-state" data-tone={status.tone}>
             <span className="pilot-overline"><WashingMachine size={17}/> {simulated?'模拟状态 · 仅供测试':'当前运行状态'}</span>
             <strong><i aria-hidden="true"/>{simulated&&status.tone==='idle'?'模拟空闲':simulated&&status.tone==='running'?'模拟运行':status.label}</strong>
-            {current==='running'&&runMinutes!==null&&<p className="pilot-elapsed">已洗 {runMinutes} 分钟</p>}
+            {current==='running'&&runMinutes!==null&&<p className="pilot-elapsed">已洗 {runMinutes} 分钟{cycle?.outcome==='active'&&cycle.eta?` · ${etaSummary(cycle.eta)}`:''}</p>}
             <p>{report?.state_at?`${simulated?'模拟读数':report.state_source==='power_fallback'?'按当前功率推断':'规则判断'} · ${stamp(report.state_at)} 更新`:'等待有效状态上报'}</p>
-            {currentPhase&&<p>最近标注阶段 · {phases[currentPhase.phase]}</p>}
+            {currentPhase?<p>最近标注阶段 · {phases[currentPhase.phase]}</p>:current==='running'&&cycle?.outcome==='active'&&cycle.auto_phases?.current_phase&&<p>自动识别阶段 · {autoPhaseNames[cycle.auto_phases.current_phase]??cycle.auto_phases.current_phase}</p>}
             {binding&&!sample&&<button type="button" className="pilot-button pilot-sticker-button" onClick={()=>setSticker(binding)}><QrCode size={16}/>生成本机二维码</button>}
           </div>
           <div className="pilot-hero-energy"><span className="pilot-overline"><Zap size={17}/> {date===today?'今日用电':'当日用电'}</span>
@@ -897,6 +911,7 @@ export default function Pilot({api}: {api:Request}) {
           <PowerChart chart={cycle.chart} start={cycle.started_at} end={Math.min(cycle.ended_at??report!.now,cycle.started_at+86_400_000)} marks={cycle.marks}
             onPickTime={manage?(ts=>{setPickedTime(localInput(ts));setMessage(`已选中曲线时间 ${stamp(ts)}，可直接保存阶段标注`);}):undefined}/>
           <p className="pilot-hint">缺失 {runtime(cycle.energy.missing_seconds)} · 阶段 {cycle.marks.length?cycle.marks.map(m=>`${time(m.timestamp)} ${phases[m.phase]}`).join(' / ')+'（人工标注）':'未知'}</p>
+          {activeAutoPhases(cycle.auto_phases).length>0&&<p className="pilot-hint">自动阶段识别（净功率规则，基线 {number(cycle.auto_phases?.idle_w,1)} W）：{activeAutoPhases(cycle.auto_phases).map(s=>`${time(s.start)} ${autoPhaseNames[s.phase]??s.phase}（${runtime(s.duration_s)}）`).join(' → ')}</p>}
           {manage&&<CycleLabels key={cycle.id+':'+cycle.program} cycle={cycle} pickedTime={pickedTime} save={saveCycle}/>}
         </>:<p className="pilot-hint">暂无完整洗程。可在管理区按实际开始和结束时间补记。</p>}
       </section>}
