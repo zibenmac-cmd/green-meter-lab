@@ -19,7 +19,7 @@ import { campusRoute } from './campus';
 import { scopeSQL } from '../lib/campus-v21.mjs';
 import { SIM_PREFIX, SIM_PROFILE, simulatorDevice, readingSource, simulatedSession } from '../lib/meter-source.mjs';
 import { CONFIG, dateRange, dayKey, validateConfig, validateRows, toCSV } from '../lib/energy-v2.mjs';
-import { FEATURE_VERSION, realSocketProfile, validateCapture, train, predict, labelKey, features } from '../lib/learning-v2.mjs';
+import { FEATURE_VERSION, realSocketProfile, validateCapture, train, predict, labelKey, features, voteWindow } from '../lib/learning-v2.mjs';
 
 interface Env extends AuthEnv {
   ASSETS: Fetcher;
@@ -547,21 +547,27 @@ async function ingest(req: Request, env: Env) {
   const model = !virtual && !isFloor && profile ? await currentModel(env, profile) : null;
   let streak = previous?.profile === profile ? previous.streak || 0 : 0,
     candidate = previous?.candidate || '',
+    voteHistory: string[] = previous?.profile === profile && Array.isArray(previous.voteHistory) ? previous.voteHistory : [],
     lastTime = previous?.signal?.time ? Date.parse(previous.signal.time) : 0,
     match: any = null;
   for (const w of [...signal].sort((a: any, b: any) => Date.parse(a.time) - Date.parse(b.time))) {
     const t = Date.parse(w.time);
     if (t <= lastTime) continue;
-    if (t - lastTime > 2100) streak = 0;
-    const result = model ? predict(model, w.values) : null;
-    if (result?.key) {
-      streak = result.key === candidate ? streak + 1 : 1;
-      candidate = result.key;
-      match = streak >= 3 ? result : null;
-    } else {
+    if (t - lastTime > 5000) {
       streak = 0;
-      candidate = '';
-      match = result;
+      voteHistory = [];
+    }
+    const result = model ? predict(model, w.values) : null;
+    const voted = voteWindow(voteHistory, result, 5, 3);
+    voteHistory = voted.history;
+    if (result?.key) {
+      streak = voted.votes;
+      candidate = result.key;
+      match = voted.match;
+    } else {
+      streak = voted.votes;
+      candidate = voted.match?.key || '';
+      match = voted.match ?? result;
     }
     const r = rows.find((r: any) => Math.abs(r.timestamp - t) < 1000);
     if (r && r.state_source !== 'manual' && match?.key) {
@@ -598,6 +604,7 @@ async function ingest(req: Request, env: Env) {
           match,
           streak,
           candidate,
+          voteHistory,
           protocol: virtual ? 'simulator' : 'socket128',
           sample_rate_configured: input.sample_rate_configured || 6400,
         }),
