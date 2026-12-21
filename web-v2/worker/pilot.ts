@@ -1,3 +1,4 @@
+import { washerFloor } from '../lib/washer-status.mjs';
 import { readingSource, simulatedSession } from '../lib/meter-source.mjs';
 import { dateRange, dayKey, DAY } from '../lib/energy-v2.mjs';
 import { estimateWashEta, segmentWashPhases } from '../lib/wash-phase.mjs';
@@ -39,6 +40,14 @@ export type PilotDeviceSummary = {
   power: number | null;
   quality: string | null;
   active_cycle_started_at: number | null;
+  floor_number: number | null;
+  floor_override: number | null;
+  location: string;
+  last_finished_at: number | null;
+  reading_at: number | null;
+  supply_off: boolean;
+  phase: string | null;
+  eta: ReturnType<typeof estimateWashEta>;
 };
 type Cycle = {
   id: string; started_at: number; ended_at: number | null; event_at: number;
@@ -69,8 +78,13 @@ function dbKey(db: D1Database): number {
 
 export function clearPilotCache(device?: string, db?: D1Database) {
   if (!device && !db) {
+    boardCache = new WeakMap();
     pilotCache.clear();
     return;
+  }
+  if (db) {
+    if (device) boardCache.get(db)?.delete(device);
+    else boardCache.delete(db);
   }
   const dbPrefix = db ? `${dbKey(db)}|` : '';
   for (const key of pilotCache.keys()) {
@@ -264,6 +278,46 @@ function computeSeries(rows: ReadingRow[], start: number, end: number, step: num
   return { points, truncated: ordered.length > 1600 };
 }
 
+// Keep the public board independent of the day chart. Only running machines
+// need a short power window and recent cycle durations, independent of viewers.
+type BoardData = { key:string; expires:number; phase:string|null; history:Cycle[] };
+let boardCache = new WeakMap<D1Database,Map<string,BoardData>>();
+
+async function addProgress(db:D1Database, d:PilotDeviceSummary, key:string|null, now:number) {
+  const start=d.active_cycle_started_at;
+  if (!key || !d.collecting || d.supply_off || start==null || d.state!=='running' ||
+      start>now || now-start>4*3600_000 || !d.reading_at) return;
+  let cache=boardCache.get(db);
+  if(!cache){cache=new Map();boardCache.set(db,cache);}
+  let item=cache.get(d.device_id);
+  if(!item || item.key!==key || item.expires<=now) {
+    const [cycles, power]=await Promise.all([
+      db.prepare('SELECT id,started_at,ended_at,outcome,program FROM pilot_wash_cycles WHERE device_id=? ORDER BY started_at DESC LIMIT 24')
+        .bind(d.device_id).all<Cycle>(),
+      db.prepare('SELECT timestamp,power,session_id FROM readings_v2 WHERE device_id=? AND timestamp>=? AND timestamp<=? ORDER BY timestamp DESC LIMIT 96')
+        .bind(d.device_id,Math.max(start,d.reading_at-120000),d.reading_at)
+        .all<{timestamp:number;power:number;session_id:string}>()
+    ]);
+    // Do not join separate sampling sessions or infer a spin from an old burst.
+    const points=power.results;
+    const cut=points.findIndex((r,i)=>i>0 && (r.session_id!==points[0].session_id || points[i-1].timestamp-r.timestamp>MAX_GAP));
+    const series=points.slice(0,cut<0?points.length:cut);
+    const stage=segmentWashPhases(series).phases.at(-1);
+    const phase=stage && stage.duration_s>=30 && d.reading_at-stage.end<30000 ? stage.phase : null;
+    item={key,expires:now+45_000,phase,history:cycles.results};
+    if(cache.size>=32)cache.delete(cache.keys().next().value!);
+    cache.set(d.device_id,item);
+  }
+  const cycle=item.history[0];
+  if(!cycle || cycle.started_at!==start || cycle.outcome!=='active')return;
+  d.phase=item.phase;
+  // A mid-cycle spin can precede rinsing. Prefer strong contrary history.
+  const history=estimateWashEta(cycle,item.history,null,now);
+  const spin=item.phase==='spin' && history?.status==='ready' &&
+    history.max_minutes!=null && history.max_minutes<=8;
+  d.eta=spin ? estimateWashEta(cycle,item.history,{current_phase:'spin',spin_count:1},now) : history;
+}
+
 export async function readPilot(db: D1Database, query: URLSearchParams, viewer: PilotViewer = { role: 'public', email: null }) {
   const now = Date.now();
   const date = query.get('date') || dayKey(now);
@@ -275,15 +329,20 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
   const rows = (await db.prepare(`
     SELECT ids.value AS device_id, r.reported_at, r.received_at AS reported_received, r.payload AS report,
       l.received_at AS live_received, l.payload AS live,
-      (SELECT id||':'||event_at FROM pilot_wash_cycles
-        WHERE device_id=ids.value ORDER BY started_at DESC LIMIT 1) AS cycle_update,
-      (SELECT CASE WHEN outcome='active' THEN started_at END FROM pilot_wash_cycles
-        WHERE device_id=ids.value ORDER BY started_at DESC LIMIT 1) AS active_cycle_started_at
-    FROM json_each(?) AS ids
+      c.id||':'||c.event_at AS cycle_update,
+      CASE WHEN c.outcome='active' THEN c.started_at END AS active_cycle_started_at,
+      CASE WHEN c.outcome IN ('complete','suspected_finished') THEN c.ended_at END AS last_finished_at,
+      (SELECT f.number FROM placements_v21 p JOIN floors_v21 f ON p.floor_id=f.id
+        WHERE p.device_id=ids.value AND p.valid_from<=?1 AND (p.valid_to IS NULL OR p.valid_to>?1)
+        ORDER BY p.valid_from DESC LIMIT 1) AS registered_floor
+    FROM json_each(?2) AS ids
+    LEFT JOIN pilot_wash_cycles c ON c.rowid=(SELECT rowid FROM pilot_wash_cycles
+      WHERE device_id=ids.value ORDER BY started_at DESC LIMIT 1)
     LEFT JOIN pilot_gateway_status r ON r.device_id=ids.value
     LEFT JOIN live_v2 l ON l.device_id=ids.value
-  `).bind(JSON.stringify(bindings.map(item => item.device_id))).all<{
+  `).bind(now,JSON.stringify(bindings.map(item => item.device_id))).all<{
     device_id: string; reported_at: number | null; reported_received: number | null; report: string | null;
+    last_finished_at: number | null; registered_floor: number|null;
     live_received: number | null; live: string | null; cycle_update: string | null; active_cycle_started_at: number | null;
   }>()).results;
   const byDevice = new Map(rows.map(row => [row.device_id, row]));
@@ -301,9 +360,16 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
         (!diagnostic && Boolean(row?.live_received) && !collecting),
       power: collecting ? live.power ?? null : null, quality: collecting ? live.quality ?? null : null,
       active_cycle_started_at: row?.active_cycle_started_at ?? null,
+      last_finished_at:row?.last_finished_at ?? null, reading_at:live?.timestamp ?? null,
+      floor_number:washerFloor(item,row?.registered_floor), floor_override:item.floor_number ?? null,
+      location:item.location ?? '', supply_off:Boolean(gateway_online && diagnostic?.relay==='off'),
+      phase:null, eta:null,
     };
     return { summary, live, diagnostic, row };
   });
+  if (query.get('live')==='1') {
+    await Promise.all(snapshots.map(({summary,row}) => addProgress(db,summary,row?.cycle_update ?? null,now)));
+  }
   const devices = snapshots.map(item => item.summary);
   if (!binding) return { binding: null, devices, date, now, viewer };
   const device = binding.device_id;
@@ -351,7 +417,9 @@ export async function readPilot(db: D1Database, query: URLSearchParams, viewer: 
     ]);
     const scopedRows = cycleRows.filter(r => r.timestamp >= cycle.started_at && r.timestamp <= cycleEnd);
     const autoPhases = segmentWashPhases(scopedRows);
-    const eta = estimateWashEta(cycle, recent.results, autoPhases, now);
+    const baseline = estimateWashEta(cycle, recent.results, null, now);
+    const eta = baseline?.status==='ready' && baseline.max_minutes!=null && baseline.max_minutes<=8
+      ? estimateWashEta(cycle, recent.results, autoPhases, now) : baseline;
     detail = {
       ...visibleCycle(cycle),
       energy: computeEnergy(cycleRows, cycle.started_at, cycleEnd),

@@ -1,3 +1,4 @@
+import { washerImpact } from './washer-impact';
 import { authRoute, readEditors, saveEditors, sessionInfo, sha, type AuthEnv } from './auth';
 import {
   bindCollector,
@@ -755,6 +756,9 @@ export default {
       const session = await sessionInfo(req, env);
       if (!session.authenticated) return json({ error: '请先登录以访问真实数据' }, 401);
       const isOwner = session.role === 'owner';
+      if (path === '/api/pilot/impact' && req.method==='GET') {
+        return json(await washerImpact(env.DB,Number(u.searchParams.get('days')??'7'),await config(env)));
+      }
       if (path === '/api/pilot/binding' && ['PUT', 'DELETE'].includes(req.method)) {
         if (!isOwner) return json({ error: '仅主管理员可修改洗衣机绑定' }, 403);
         const input = await body(req);

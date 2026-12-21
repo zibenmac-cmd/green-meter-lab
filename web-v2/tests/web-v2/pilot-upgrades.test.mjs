@@ -165,3 +165,115 @@ test('stopping a dedicated simulator does not trigger an offline webhook', async
   assert.equal(result.alerted,0);
   assert.equal(notify.mock.callCount(),0);
 });
+
+const {ranked,statusOf,reminderReady,placeOf} = await import('../../lib/washer-status.mjs');
+const {washerImpact}=await import('../../worker/washer-impact.ts');
+
+test('floor override and location survive old clients, placements precede legacy name fallback',async t=>{
+  const {db,sqlite}=createD1(t);
+  const device_id='washer-01', name='1楼洗衣机01';
+  const read=async()=> (await readPilot(db,new URLSearchParams('live=1'))).devices[0];
+  await bindPilot(db,{device_id,name});
+  assert.equal(placeOf(await read()).label,'1 楼 · 01 号机');
+  sqlite.exec("INSERT INTO floors_v21 VALUES('F2',2,0); INSERT INTO placements_v21 VALUES('p','washer-01','F2',0,NULL);");
+  assert.equal((await read()).floor_number,2);
+  await bindPilot(db,{device_id,name,location:' 东侧 ',floor_number:7});
+  await bindPilot(db,{device_id,name:'01 号机'});
+  assert.equal(placeOf(await read()).label,'7 楼 · 东侧 · 01 号机');
+  for(const floor_number of [0,1.5,101,'2'])await assert.rejects(bindPilot(db,{device_id,name,floor_number}),/楼层/);
+  await assert.rejects(bindPilot(db,{device_id,name,location:'a'.repeat(33)}),/位置/);
+  await bindPilot(db,{device_id,name,location:'',floor_number:null});
+  assert.equal((await read()).floor_number,2);
+  assert.equal((await read()).location,'');
+});
+
+test('student ranking, reminder freshness, 8 minute cutoff, pickup grace and stale or powered-off readings',()=>{
+  const now=Date.now();
+  const d={device_id:'meter',name:'洗衣机',state:'standby',reading_at:now,collecting:true,data_source:'meter'};
+  const state=change=>statusOf({...d,...change},now);
+  assert.equal(state({}),'idle');
+  assert.equal(state({supply_off:true}),'disabled');
+  assert.equal(state({reading_at:now-60000}),'unknown');
+  assert.equal(state({collecting:false}),'unknown');
+  assert.equal(state({active_cycle_started_at:now-90000}),'paused');
+  assert.equal(state({last_finished_at:now-899999}),'finished');
+  assert.equal(state({last_finished_at:now-900000}),'idle');
+  assert.equal(state({data_source:'unknown'}),'unknown');
+  const run={...d,state:'running',eta:{max_minutes:9}};
+  const soon={...run,eta:{max_minutes:8}};
+  const demo={...d,data_source:'simulator'};
+  assert.deepEqual(ranked([demo,{...d,offline:true},run,soon,d],now).map(d=>d.status),['idle','soon','running','offline','idle']);
+  assert.equal(reminderReady(d,now-500,now),true);
+  for(const x of [run,demo,{...d,offline:true},{...d,last_finished_at:now-1}])assert.equal(reminderReady(x,now-500,now),false);
+  assert.equal(reminderReady(d,now,now),false);
+});
+
+test('all live machines expose phase, ETA and recent finish, without disclosing old cycles or predicting a mid-cycle spin',async t=>{
+  const {db,sqlite}=createD1(t);
+  const now=Date.now()-1000;
+  const write=sqlite.prepare("INSERT INTO pilot_wash_cycles(device_id,id,started_at,ended_at,event_at,outcome,source) VALUES(?,?,?,?,?,?,'rule')");
+  for(const [i,id] of ['wash-a','wash-b','wash-c','wash-d'].entries()){
+    await bindPilot(db,{device_id:id,name:id});
+    const start=now-(i===1?38:25)*60000;
+    for(let j=1;j<=3;j++){
+      const at=start-j*86400000;
+      write.run(id,'old'+j,at,at+42*60000,at+42*60000,i===3?'interrupted':'complete');
+    }
+    write.run(id,'current',start,i===2?now-10000:null,now,i===2?'suspected_finished':'active');
+    sqlite.prepare('INSERT INTO live_v2 VALUES(?,?,?)').run(id,JSON.stringify({timestamp:now,power:i===2?0:380,data_source:'meter'}),now);
+    for(let j=0;j<10;j++)sqlite.prepare("INSERT INTO readings_v2(device_id,timestamp,session_id,power,quality) VALUES(?,?,'read',380,'reference')").run(id,now-j*10000);
+  }
+  const report=await readPilot(db,new URLSearchParams('live=1'));
+  const [mid,late,done,unknown]=report.devices;
+  assert.equal(mid.phase,'spin');
+  assert.equal(mid.eta.status,'ready');
+  assert.ok(mid.eta.max_minutes>8);
+  assert.equal(late.eta.status,'finishing');
+  assert.equal(done.last_finished_at,now-10000);
+  assert.equal(unknown.eta.status,'collecting');
+  assert.equal(unknown.eta.sample_count,0);
+  assert.equal(report.list,undefined);
+  assert.equal(late.history,undefined);
+  assert.equal(late.diagnostic,undefined);
+});
+
+test('impact view groups Macau dates, splits midnight, keeps missing days empty and excludes simulated readings',async t=>{
+  const {db,sqlite}=createD1(t);
+  const now=Date.parse('2026-12-21T06:00:00+08:00');
+  const midnight=Date.parse('2026-12-20T00:00:00+08:00');
+  const config={tariff:2,carbon:.7};
+  for (const [id,source] of [['washer1','meter'],['gml-sim-s','simulator']]){
+    await bindPilot(db,{device_id:id,name:id});
+    sqlite.prepare("INSERT INTO live_v2 VALUES(?,?,?)").run(id,JSON.stringify({data_source:source}),now);
+    const stmt=sqlite.prepare("INSERT INTO readings_v2(device_id,timestamp,session_id,power,quality) VALUES(?,?,?,3600,'reference')");
+    for(const n of [-10,10,100,110])stmt.run(id,midnight+n*1000,n<100?'power':'pc-sim-11223344');
+    sqlite.prepare("INSERT INTO pilot_wash_cycles(device_id,id,started_at,ended_at,event_at,outcome,source) VALUES(?,'cycle',?,?,?,'complete','manual')")
+      .run(id,midnight+19*3600000,midnight+20*3600000,now);
+  }
+  const result=await washerImpact(db,7,config,now);
+  assert.equal(result.machines,1);
+  assert.equal(result.days.length,7);
+  assert.equal(result.days[6].date,'2026-12-20');
+  assert.equal(result.days[5].seconds,10);
+  assert.equal(result.days[6].seconds,10);
+  assert.equal(result.current,.02);
+  assert.equal(result.cost,.04);
+  assert.ok(Math.abs(result.emissions-.014)<1e-9);
+  assert.equal(result.avoided,null);
+  assert.equal(result.hours[19],1);
+  assert.equal((await washerImpact(db,30,config,now)).days.length,30);
+  await assert.rejects(washerImpact(db,250,config,now),/区间/);
+});
+
+test('impact computes avoided carbon only across comparable calibrated periods',async t=>{
+  const {db,sqlite}=createD1(t), end=Date.parse('2026-12-21T00:00:00+08:00');
+  await bindPilot(db,{device_id:'ac',name:'机位'});
+  sqlite.prepare('INSERT INTO live_v2 VALUES(?,?,?)').run('ac',JSON.stringify({data_source:'meter'}),end);
+  const insert=sqlite.prepare("INSERT INTO readings_v2(device_id,timestamp,session_id,power,quality) VALUES('ac',?,'real',?,'calibrated')");
+  sqlite.exec('BEGIN');
+  for(let i=0;i<=14*1440;i++)insert.run(end-(14*1440-i)*60000,i<7*1440?200:100);
+  sqlite.exec('COMMIT');
+  const r=await washerImpact(db,7,{tariff:.6,carbon:1},end);
+  assert.equal(r.coverage,1);
+  assert.ok(Math.abs(r.avoided-16.8)<.01);
+});

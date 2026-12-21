@@ -5,9 +5,10 @@ import {
 } from 'lucide-react';
 
 const primary = [
-  { id:'overview', name:'运行概览', icon:LayoutDashboard },
+  { id:'overview', name:'空闲查询', icon:LayoutDashboard },
   { id:'usage', name:'用电统计', icon:ChartNoAxesCombined },
   { id:'cycles', name:'洗程记录', icon:Clock3 },
+  { id:'impact', name:'节能统计', icon:Leaf },
   { id:'management', name:'数据管理', icon:Settings },
 ] as const;
 

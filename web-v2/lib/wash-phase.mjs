@@ -207,7 +207,8 @@ export function estimateWashEta(cycle, historyCycles, phaseResult, now = Date.no
 
   const elapsedMin = Math.max(0, (now - cycle.started_at) / 60_000);
   const completed = (historyCycles ?? []).filter(c =>
-    c && c.id !== cycle.id && c.ended_at != null &&
+    c && c.id !== cycle.id && ['complete','suspected_finished'].includes(c.outcome) &&
+    c.ended_at != null && c.ended_at <= cycle.started_at &&
     c.ended_at - c.started_at >= 600_000 &&
     c.ended_at - c.started_at <= 14_400_000,
   );
@@ -247,8 +248,12 @@ export function estimateWashEta(cycle, historyCycles, phaseResult, now = Date.no
   const p25 = quantile(basis, 0.25);
   const p50 = quantile(basis, 0.50);
   const p75 = quantile(basis, 0.75);
-  const minRem = Math.max(1, Math.round(p25 - elapsedMin));
-  const maxRem = Math.max(minRem, Math.round(p75 - elapsedMin));
+  if (elapsedMin >= p75) {
+    return {status:'overdue', min_minutes:null, max_minutes:null, source:'overdue',
+      sample_count:basis.length, required_samples:3};
+  }
+  const minRem = Math.max(1, Math.ceil(p25 - elapsedMin));
+  const maxRem = Math.max(minRem, Math.ceil(p75 - elapsedMin));
 
   return {
     status: 'ready',

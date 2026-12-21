@@ -6,7 +6,7 @@ type AuthCacheEntry =
   | { expires: number; kind: 'legacy' }
   | { expires: number; kind: 'none' };
 
-export type PilotBinding = { device_id: string; name: string; bound_at: number };
+export type PilotBinding = { device_id: string; name: string; bound_at: number; floor_number?: number; location?: string };
 const PILOT_BINDING = 'washer_pilot';
 const PILOT_BINDINGS = 'washer_pilots';
 const MAX_PILOT_BINDINGS = 20;
@@ -131,7 +131,14 @@ export async function bindPilot(db: D1Database, data: any) {
   const { list: current, previous } = await bindingSnapshot(db);
   const idx = current.findIndex((b) => b.device_id === device);
   if (idx === -1 && current.length >= MAX_PILOT_BINDINGS) throw Error(`最多绑定 ${MAX_PILOT_BINDINGS} 台洗衣机`);
+  // A name-only edit from older clients must preserve any assigned location.
+  const floor = data.floor_number === undefined ? current[idx]?.floor_number : data.floor_number;
+  if (floor != null && (!Number.isInteger(floor) || floor < 1 || floor > 100)) throw Error('楼层应为 1 至 100 的整数');
+  const location = data.location === undefined ? current[idx]?.location : data.location;
+  if (location != null && (typeof location !== 'string' || location.trim().length > 32)) throw Error('位置最多 32 个字符');
   const binding: PilotBinding = {
+    ...(floor != null ? {floor_number:floor} : {}),
+    ...(location?.trim() ? {location:location.trim()} : {}),
     device_id: device,
     name,
     bound_at: idx >= 0 ? current[idx].bound_at : Date.now(),
